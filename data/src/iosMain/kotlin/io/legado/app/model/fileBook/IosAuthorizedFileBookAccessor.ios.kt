@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+
 package io.legado.app.model.fileBook
 
 import io.legado.app.constant.AppLog
@@ -175,7 +177,7 @@ class IosAuthorizedFileBookAccessor(
         // 内嵌封面优先 (音频/视频都可能带)
         val artwork = AVMetadataItem.metadataItemsFromArray(
             asset.commonMetadata, AVMetadataCommonKeyArtwork, AVMetadataKeySpaceCommon,
-        )?.firstOrNull()?.dataValue as? NSData
+        ).firstOrNull()?.dataValue as? NSData
         if (artwork != null) {
             File(destPath).parentFile?.mkdirs()
             if (artwork.writeToFile(destPath, atomically = true)) return@runCatching true
