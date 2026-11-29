@@ -148,6 +148,14 @@
 -keep class okhttp3.*{*;}
 -keepclassmembers class okhttp3.** {    *** protocol(...);}
 -dontwarn okhttp3.internal.**
+
+############################
+# NanoHTTPD / NanoWSD (Web 服务 & TVBox 本地代理)
+# NanoHTTPD.Method.lookup() 经枚举常量 / values() / valueOf() 按 HTTP 方法名查找，
+# 裁剪后所有请求都会报错 "BAD REQUEST: Syntax error. HTTP verb GET unhandled."
+############################
+-keep class fi.iki.elonen.** { *; }
+-dontwarn fi.iki.elonen.**
 # okhttp3 子包: 上方只有单星 okhttp3.*, 不含 okhttp3.internal 等子包;
 # 覆盖 okhttp3.zstd.Zstd / okhttp3.brotli.Brotli(BrotliInterceptor) (官方 okhttp-zstd/okhttp-brotli
 # 工件): 扩展 dex 按名引用, 宿主源码零直调, 不 keep 即被整包裁光; 与 app 端规则同构
