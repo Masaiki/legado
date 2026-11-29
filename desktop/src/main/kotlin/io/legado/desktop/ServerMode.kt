@@ -2,6 +2,8 @@ package io.legado.desktop
 
 import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDatabaseProviders
+import io.legado.app.help.AppWebDavShared
+import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.registerJvmDebugState
 import io.legado.app.help.crash.CrashMarkerProviders
 import io.legado.app.help.file.desktopAppRootDir
@@ -13,11 +15,22 @@ import io.legado.desktop.help.DataRootLock
 import io.legado.desktop.help.DesktopCrashHandler
 import io.legado.desktop.help.DesktopCrashLogDirs
 import io.legado.desktop.ui.DesktopWindowHandle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.CountDownLatch
 import kotlin.system.exitProcess
 
 private const val TAG = "legado-desktop"
+private const val SERVER_PROGRESS_SYNC_INTERVAL_MS = 3 * 60_000L
 
 /**
  * 桌面端纯命令行模式 (`--server`): 不建窗口、不初始化 AWT/Compose/mediamp, 启动 Web 服务并常驻。
@@ -69,8 +82,11 @@ fun runServerMode(args: Array<String>) {
         exitProcess(1)
     }
     println("legado server ready: ${result.addresses.joinToString(", ")}")
+    val progressSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    startPeriodicProgressSync(progressSyncScope)
     Runtime.getRuntime().addShutdownHook(
         Thread({
+            progressSyncScope.cancel()
             runCatching { WebServerManager.stop() }
             // 桌面 GUI 的退出链 (exitProgram) 不关库, 命令行模式必须显式收尾:
             // 被 SIGTERM 打断时 Room 的 -wal 需要正常关闭才会合并
@@ -81,6 +97,37 @@ fun runServerMode(args: Array<String>) {
         }, "legado-server-shutdown")
     )
     CountDownLatch(1).await()
+}
+
+/**
+ * 命令行常驻模式定时拉取 WebDAV 阅读进度（仅在开启同步且已配置账号密码时执行）。
+ *
+ * 启动期首轮已由 [DesktopCore.startupBackgroundTasks] 触发，此处周期刷新以应对长时间运行；
+ * 若启动期因网络就绪慢导致 [AppWebDavShared.authorization] 为空，定时循环会按配置重试认证。
+ */
+internal fun startPeriodicProgressSync(
+    scope: CoroutineScope,
+    intervalMs: Long = SERVER_PROGRESS_SYNC_INTERVAL_MS,
+): Job = scope.launch {
+    while (isActive) {
+        delay(intervalMs)
+        runCatching {
+            val config = AppConfigProviders.get()
+            if (!config.syncBookProgress) return@runCatching
+            if (config.webDavAccount.isBlank() || config.webDavPassword.isBlank()) {
+                return@runCatching
+            }
+            if (AppWebDavShared.authorization == null) {
+                AppWebDavShared.upConfig()
+            }
+            if (AppWebDavShared.authorization != null) {
+                AppWebDavShared.downloadAllBookProgress()
+            }
+        }.onFailure {
+            currentCoroutineContext().ensureActive()
+            AppLog.put("Server periodic WebDAV progress sync failed: ${it.message}", it, tag = TAG)
+        }
+    }
 }
 
 /**

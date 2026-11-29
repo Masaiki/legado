@@ -795,16 +795,32 @@ object AppWebDavShared {
                 return@forEach
             }
             getBookProgress(book)?.let { bookProgress ->
-                if (bookProgress.durChapterIndex > book.durChapterIndex
-                    || (bookProgress.durChapterIndex == book.durChapterIndex
-                        && bookProgress.durChapterPos > book.durChapterPos)
+                val isNewerTime = bookProgress.durChapterTime > book.durChapterTime
+                val isAhead = bookProgress.durChapterIndex > book.durChapterIndex ||
+                    (bookProgress.durChapterIndex == book.durChapterIndex &&
+                        bookProgress.durChapterPos > book.durChapterPos)
+                val isUnsyncedFreshBook = book.syncTime == 0L &&
+                    book.durChapterIndex == 0 &&
+                    book.durChapterPos == 0
+                if (isNewerTime ||
+                    (bookProgress.durChapterTime == book.durChapterTime && isAhead) ||
+                    (isUnsyncedFreshBook && isAhead)
                 ) {
-                    book.durChapterIndex = bookProgress.durChapterIndex
-                    book.durChapterPos = bookProgress.durChapterPos
-                    book.durChapterTitle = bookProgress.durChapterTitle
-                    book.durChapterTime = bookProgress.durChapterTime
-                    book.syncTime = systemCurrentTimeMillis()
-                    AppDbProviders.get().bookDao.update(book)
+                    val bookDao = AppDbProviders.get().bookDao
+                    val latest = bookDao.getBook(book.bookUrl) ?: return@forEach
+                    if (bookProgress.durChapterTime < latest.durChapterTime &&
+                        !(latest.syncTime == 0L && latest.durChapterIndex == 0 && latest.durChapterPos == 0)
+                    ) {
+                        return@forEach
+                    }
+                    bookDao.updateProgress(
+                        bookUrl = latest.bookUrl,
+                        durChapterIndex = bookProgress.durChapterIndex,
+                        durChapterPos = bookProgress.durChapterPos,
+                        durChapterTime = bookProgress.durChapterTime,
+                        durChapterTitle = bookProgress.durChapterTitle,
+                    )
+                    bookDao.upSyncTime(latest.bookUrl, systemCurrentTimeMillis())
                 }
             }
         }
