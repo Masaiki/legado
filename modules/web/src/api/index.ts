@@ -83,7 +83,8 @@ export const parseLeagdoHttpUrlWithDefault = (
   } else if (port !== '') {
     legado_webSocket_port = String(Number(port) + 1)
   } else {
-    legado_webSocket_port = protocol.startsWith('https:') ? '444' : '81'
+    // 默认端口 (80/443，通常位于反向代理或 Cloudflare Tunnel 后) 复用页面同源端口
+    legado_webSocket_port = ''
   }
   const legado_webSocket_protocol = protocol.startsWith('https:')
     ? 'wss://'

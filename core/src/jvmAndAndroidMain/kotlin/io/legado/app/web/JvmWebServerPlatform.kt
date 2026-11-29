@@ -38,7 +38,8 @@ abstract class JvmWebServerPlatform : WebServerPlatform {
         val httpServer = HttpServer(port)
         val webSocketServer = WebSocketServer(port + 1)
         return try {
-            httpServer.start()
+            // 与 WebSocketServer 一致使用 AppConst.timeLimit, 避免同端口 WebSocket 长连接按默认 5s 超时断开
+            httpServer.start(AppConst.timeLimit.toInt())
             // 通信超时设置 (对齐 app 端 webSocketServer?.start(AppConst.timeLimit.toInt()))
             webSocketServer.start(AppConst.timeLimit.toInt())
             this.httpServer = httpServer

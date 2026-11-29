@@ -17,18 +17,23 @@ import io.legado.app.web.utils.WebStringsProviders
  */
 class WebSocketServer(port: Int) : NanoWSD(port) {
 
-    override fun openWebSocket(handshake: IHTTPSession): WebSocket? {
-        // 拉起 Service 续命 (app 端) / no-op (桌面端)
-        WebServerManager.serve()
-        val cannotEmptyMsg = WebStringsProviders.get().cannotEmpty
-        return when (handshake.uri) {
-            "/bookSourceDebug" -> {
-                NanoWsSession(handshake) { session -> DebugWsHandler(session, cannotEmptyMsg) }
+    override fun openWebSocket(handshake: IHTTPSession): WebSocket? =
+        openWebSocketSession(handshake)
+
+    companion object {
+        internal fun openWebSocketSession(handshake: IHTTPSession): WebSocket? {
+            // 拉起 Service 续命 (app 端) / no-op (桌面端)
+            WebServerManager.serve()
+            val cannotEmptyMsg = WebStringsProviders.get().cannotEmpty
+            return when (handshake.uri) {
+                "/bookSourceDebug" -> {
+                    NanoWsSession(handshake) { session -> DebugWsHandler(session, cannotEmptyMsg) }
+                }
+                "/searchBook" -> {
+                    NanoWsSession(handshake) { session -> SearchWsHandler(session, cannotEmptyMsg) }
+                }
+                else -> null
             }
-            "/searchBook" -> {
-                NanoWsSession(handshake) { session -> SearchWsHandler(session, cannotEmptyMsg) }
-            }
-            else -> null
         }
     }
 }

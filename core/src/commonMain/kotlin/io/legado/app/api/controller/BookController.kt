@@ -3,6 +3,7 @@ package io.legado.app.api.controller
 import io.legado.app.api.ReturnData
 import io.legado.app.api.controller.BookController.getImg
 import io.legado.app.api.controller.ReadBookStateProviders.getOrNull
+import io.legado.app.constant.AppLog
 import io.legado.app.constant.BookType
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
@@ -30,6 +31,10 @@ import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.isSecurityException
 import io.legado.app.utils.stackTraceStr
 import io.legado.app.utils.systemCurrentTimeMillis
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -75,6 +80,138 @@ object BookController {
     /** 目录/书源切换串行化，防止同一 bookUrl 的并发请求交叉覆盖 Book 与 chapters。 */
     private val catalogMutationMutex = Mutex()
 
+    /** 云端进度拉取抽象，默认委托 [AppWebDavShared]，测试可替换为内存桩。 */
+    internal interface CloudProgressSyncPort {
+        fun isEnabled(): Boolean
+        suspend fun syncAllShelfProgress()
+        suspend fun fetchBookProgress(book: Book): BookProgress?
+        fun currentTimeMillis(): Long
+    }
+
+    private object DefaultCloudProgressSyncPort : CloudProgressSyncPort {
+        override fun isEnabled(): Boolean =
+            AppConfigProviders.get().syncBookProgress && AppWebDavShared.isOk
+
+        override suspend fun syncAllShelfProgress() {
+            AppWebDavShared.downloadAllBookProgress()
+        }
+
+        override suspend fun fetchBookProgress(book: Book): BookProgress? =
+            AppWebDavShared.getBookProgress(book)
+
+        override fun currentTimeMillis(): Long = systemCurrentTimeMillis()
+    }
+
+    internal const val PROGRESS_SYNC_THROTTLE_MS = 15_000L
+    private const val MAX_BOOK_SYNC_CACHE_SIZE = 256
+
+    @Volatile
+    internal var cloudProgressSyncPort: CloudProgressSyncPort = DefaultCloudProgressSyncPort
+
+    private val shelfProgressMutex = Mutex()
+
+    @Volatile
+    private var lastShelfProgressSyncAt: Long = Long.MIN_VALUE
+
+    private val bookSyncMapLock = SynchronizedObject()
+    private val lastBookProgressSyncAt = HashMap<String, Long>()
+
+    internal fun resetProgressSyncStateForTest(
+        port: CloudProgressSyncPort = DefaultCloudProgressSyncPort,
+    ) {
+        cloudProgressSyncPort = port
+        lastShelfProgressSyncAt = Long.MIN_VALUE
+        synchronized(bookSyncMapLock) {
+            lastBookProgressSyncAt.clear()
+        }
+    }
+
+    /**
+     * 书架接口节流拉取全部云端进度（单飞 + 短窗口缓存，避免切分组/频繁刷新反复打 WebDAV）。
+     */
+    private suspend fun syncShelfProgressIfDue() {
+        val port = cloudProgressSyncPort
+        if (!port.isEnabled()) return
+        val now = port.currentTimeMillis()
+        if (lastShelfProgressSyncAt != Long.MIN_VALUE &&
+            now - lastShelfProgressSyncAt < PROGRESS_SYNC_THROTTLE_MS
+        ) {
+            return
+        }
+        shelfProgressMutex.withLock {
+            val lockedNow = port.currentTimeMillis()
+            if (lastShelfProgressSyncAt != Long.MIN_VALUE &&
+                lockedNow - lastShelfProgressSyncAt < PROGRESS_SYNC_THROTTLE_MS
+            ) {
+                return
+            }
+            lastShelfProgressSyncAt = lockedNow
+            runCatching { port.syncAllShelfProgress() }.onFailure {
+                currentCoroutineContext().ensureActive()
+                AppLog.putDebug("BookController: syncShelfProgress failed: ${it.message}")
+            }
+        }
+    }
+
+    /**
+     * 打开目录或获取正文时按单本书拉取云端进度，仅当云端 durChapterTime 严格更新且书籍在书架时写回 DB。
+     */
+    private suspend fun syncBookProgressIfDue(bookUrl: String) {
+        val port = cloudProgressSyncPort
+        if (!port.isEnabled()) return
+        val now = port.currentTimeMillis()
+        val recentlySynced = synchronized(bookSyncMapLock) {
+            val prev = lastBookProgressSyncAt[bookUrl]
+            if (prev != null && now - prev < PROGRESS_SYNC_THROTTLE_MS) {
+                true
+            } else {
+                if (lastBookProgressSyncAt.size >= MAX_BOOK_SYNC_CACHE_SIZE) {
+                    lastBookProgressSyncAt.entries.removeAll {
+                        now - it.value >= PROGRESS_SYNC_THROTTLE_MS
+                    }
+                    if (lastBookProgressSyncAt.size >= MAX_BOOK_SYNC_CACHE_SIZE) {
+                        lastBookProgressSyncAt.clear()
+                    }
+                }
+                lastBookProgressSyncAt[bookUrl] = now
+                false
+            }
+        }
+        if (recentlySynced) return
+
+        val bookDao = AppDbProviders.get().bookDao
+        val book = bookDao.getBook(bookUrl) ?: return
+        if ((book.type and BookType.notShelf) > 0) return
+
+        val progress = runCatching { port.fetchBookProgress(book) }
+            .onFailure {
+                currentCoroutineContext().ensureActive()
+                AppLog.putDebug("BookController: fetchBookProgress failed: ${it.message}")
+            }
+            .getOrNull() ?: return
+        if (progress.durChapterTime <= book.durChapterTime) return
+
+        // 跨网络期间可能已有本地 saveBookProgress 写入，重查最新行再按进度列 PATCH
+        val latest = bookDao.getBook(bookUrl) ?: return
+        if ((latest.type and BookType.notShelf) > 0) return
+        if (progress.durChapterTime <= latest.durChapterTime) return
+        bookDao.updateProgress(
+            bookUrl = latest.bookUrl,
+            durChapterIndex = progress.durChapterIndex,
+            durChapterPos = progress.durChapterPos,
+            durChapterTime = progress.durChapterTime,
+            durChapterTitle = progress.durChapterTitle,
+        )
+        bookDao.upSyncTime(latest.bookUrl, port.currentTimeMillis())
+    }
+
+    private fun markBookProgressSynced(bookUrl: String) {
+        val now = cloudProgressSyncPort.currentTimeMillis()
+        synchronized(bookSyncMapLock) {
+            lastBookProgressSyncAt[bookUrl] = now
+        }
+    }
+
     /*
     * 分组号及名称
      */
@@ -90,6 +227,7 @@ object BookController {
      * 弹红色 toast 并停在上一个分组的列表上 (原 app 端返回 "未找到", 前端只好去 includes 匹配文案)。
      */
     suspend fun getBooks(parameters: Map<String, List<String>>): ReturnData {
+        syncShelfProgressIfDue()
         val groupId = parameters["groupId"]?.firstOrNull()?.toLong()
         val books = if (groupId == null) {
             AppDbProviders.get().bookDao.all().filterNot { (it.type and BookType.notShelf) > 0 }
@@ -278,6 +416,7 @@ object BookController {
         if (bookUrl.isNullOrEmpty()) {
             return returnData.setErrorMsg("参数url不能为空，请指定书籍地址")
         }
+        syncBookProgressIfDue(bookUrl)
         val requestedOrigin = parameters["origin"]?.firstOrNull()?.takeIf { it.isNotBlank() }
         val cached = catalogMutationMutex.withLock {
             val book = AppDbProviders.get().bookDao.getBook(bookUrl)
@@ -294,8 +433,12 @@ object BookController {
     /**
      * 获取正文
      */
-    suspend fun getBookContent(parameters: Map<String, List<String>>): ReturnData =
-        catalogMutationMutex.withLock { getBookContentLocked(parameters) }
+    suspend fun getBookContent(parameters: Map<String, List<String>>): ReturnData {
+        parameters["url"]?.firstOrNull()?.takeIf { it.isNotEmpty() }?.let {
+            syncBookProgressIfDue(it)
+        }
+        return catalogMutationMutex.withLock { getBookContentLocked(parameters) }
+    }
 
     private suspend fun getBookContentLocked(parameters: Map<String, List<String>>): ReturnData {
         val bookUrl = parameters["url"]?.firstOrNull()
@@ -522,6 +665,7 @@ object BookController {
                         book.syncTime = systemCurrentTimeMillis()
                     }
                     AppDbProviders.get().bookDao.update(book)
+                    markBookProgressSynced(book.bookUrl)
                     // ReadBook 同步 (app 端 ReadBook 单例未下沉, 通过 provider 注入):
                     // 当前阅读书与进度书同名同作者时, 更新 ReadBook.webBookProgress
                     val readBookProvider = ReadBookStateProviders.getOrNull()

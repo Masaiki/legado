@@ -1,6 +1,7 @@
 package io.legado.app.web
 
 import fi.iki.elonen.NanoHTTPD
+import fi.iki.elonen.NanoWSD
 import io.legado.app.api.ReturnData
 import io.legado.app.constant.AppLog
 import io.legado.app.help.coroutine.Coroutine
@@ -26,10 +27,24 @@ import java.io.Writer
  * - `LogUtils.d(TAG) { ... }` (app 专属) → [AppLog.put] (commonMain, 已下沉)
  * - 其余逻辑逐字等价, 保真红线
  */
-class HttpServer(port: Int) : NanoHTTPD(port) {
+class HttpServer(port: Int) : NanoWSD(port) {
     private val assetsWeb = AssetsWeb("web")
 
     override fun serve(session: IHTTPSession): Response {
+        // 反向代理/默认端口 (80/443) 场景会把 WebSocket Upgrade 转发到 HTTP 端口:
+        // 仅对已知 WS 路径走 NanoWSD 握手, 其余请求仍走 HTTP 分派, 同时保留 port+1 的 WebSocketServer 兼容直连。
+        if (isWebsocketRequested(session) &&
+            (session.uri == "/bookSourceDebug" || session.uri == "/searchBook")
+        ) {
+            return super.serve(session)
+        }
+        return serveHttp(session)
+    }
+
+    override fun openWebSocket(handshake: IHTTPSession): WebSocket? =
+        WebSocketServer.openWebSocketSession(handshake)
+
+    override fun serveHttp(session: IHTTPSession): Response {
         // 拉起 Service 续命 (app 端) / no-op (桌面端)
         WebServerManager.serve()
         val ct = ContentType(session.headers["content-type"]).tryUTF8()
