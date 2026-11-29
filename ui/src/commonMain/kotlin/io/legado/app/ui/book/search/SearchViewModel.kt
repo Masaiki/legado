@@ -1,5 +1,6 @@
 package io.legado.app.ui.book.search
 
+import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.BaseBook
@@ -417,6 +418,8 @@ class SearchViewModel {
         }
 
         override fun onSearchSourceError(sourceUrl: String, error: Throwable) {
+            // iOS Toast 是模态框，单源失败已由 SearchModel 记录日志。
+            if (AppConst.JS_PLATFORM == "ios") return
             runCatching { Toasters.get().toast(error.message ?: "书源搜索出错") }
         }
 
