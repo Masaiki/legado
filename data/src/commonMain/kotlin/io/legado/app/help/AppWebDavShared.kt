@@ -708,12 +708,12 @@ object AppWebDavShared {
 
     /** 拼接书籍进度的 WebDav URL。 */
     private fun getProgressUrl(name: String, author: String): String {
-        return "$bookProgressUrl${getProgressFileName(name, author)}"
+        return "$bookProgressUrl${replaceReservedChar(progressFileName(name, author))}"
     }
 
-    /** 书籍进度文件名: `${name}_${author}.json`, 保留字符转义 (与 app 端原版一致)。 */
-    private fun getProgressFileName(name: String, author: String): String {
-        return replaceReservedChar("${name}_${author}".normalizeFileName()) + ".json"
+    /** 书籍进度文件名: 目录返回的是解码后的名称，仅构造请求 URL 时转义。 */
+    internal fun progressFileName(name: String, author: String): String {
+        return "${name}_${author}".normalizeFileName() + ".json"
     }
 
     /**
@@ -786,9 +786,9 @@ object AppWebDavShared {
         if (!isNetworkAvailable()) return
         val bookProgressFiles = WebDav(bookProgressUrl, auth, dynamicAuth).listFiles()
         val map = hashMapOf<String, WebDavFile>()
-        bookProgressFiles.forEach { map[it.displayName] = it }
+        bookProgressFiles.forEach { map[it.urlName.substringAfterLast('/')] = it }
         AppDbProviders.get().bookDao.all().forEach { book ->
-            val progressFileName = getProgressFileName(book.name, book.author)
+            val progressFileName = progressFileName(book.name, book.author)
             val webDavFile = map[progressFileName] ?: return@forEach
             if (webDavFile.lastModify <= book.syncTime) {
                 // 本地同步时间大于上传时间不用同步

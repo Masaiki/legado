@@ -2,6 +2,7 @@ package io.legado.app.ui.compose.preference
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -415,13 +416,21 @@ internal fun PreferenceRow(
 ) {
     val (titleColor, summaryColor) = prefTextColors(isBottomBackground)
     // 开关身份 (角色 + 开/关状态) 由本行提供且与 enabled 无关: 行尾开关只显示状态
-    val switchModifier = if (switchState != null) {
+    val switchModifier = if (switchState != null && enabled && onClick != null && onLongClick == null) {
+        Modifier.listItemFocus().toggleable(
+            value = switchState,
+            role = Role.Switch,
+            onValueChange = { onClick() },
+        )
+    } else if (switchState != null) {
         Modifier.semantics {
             role = Role.Switch
             toggleableState = ToggleableState(switchState == true)
         }
     } else Modifier
-    val clickModifier = if ((onClick != null || onLongClick != null) && enabled) {
+    val clickModifier = if (switchState != null && onLongClick == null) {
+        Modifier
+    } else if ((onClick != null || onLongClick != null) && enabled) {
         Modifier.listItemFocus()
             .combinedClickable(
                 onClick = { onClick?.invoke() },
