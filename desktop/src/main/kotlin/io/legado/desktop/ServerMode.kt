@@ -4,12 +4,14 @@ import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDatabaseProviders
 import io.legado.app.help.AppWebDavShared
 import io.legado.app.help.config.AppConfigProviders
+import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.registerJvmDebugState
 import io.legado.app.help.crash.CrashMarkerProviders
 import io.legado.app.help.file.desktopAppRootDir
 import io.legado.app.help.ui.OpenUrlProvider
 import io.legado.app.utils.toBrowseUri
 import io.legado.app.web.WebServerManager
+import io.legado.desktop.cli.applyServerWebDavOverrides
 import io.legado.desktop.cli.resolveExplicitDataDir
 import io.legado.desktop.help.DataRootLock
 import io.legado.desktop.help.DesktopCrashHandler
@@ -44,6 +46,11 @@ private const val SERVER_PROGRESS_SYNC_INTERVAL_MS = 3 * 60_000L
  * - 开发期: `./gradlew :desktop:run -Plegado.cli`
  * - 任意产物: `java -cp "<app 目录内全部 jar>" io.legado.desktop.MainKt --server [--data-dir=<path>]`
  *
+ * WebDAV 可选环境变量 / CLI 参数 (`LEGADO_WEBDAV_URL` / `--webdav-url=`,
+ * `LEGADO_WEBDAV_ACCOUNT` / `--webdav-account=`, `LEGADO_WEBDAV_PASSWORD` / `--webdav-password=`,
+ * `LEGADO_WEBDAV_DIR` / `--webdav-dir=`, `LEGADO_SYNC_BOOK_PROGRESS` / `--sync-book-progress=`,
+ * `LEGADO_SYNC_BOOK_PROGRESS_PLUS` / `--sync-book-progress-plus=`; 密码建议走环境变量)。
+ *
  * 启动失败即非零退出: 数据目录已被其他实例占用 = 2, Web 服务无法启动 = 1。成功时把访问地址
  * 打到 stdout, 供部署脚本/面板取用。
  */
@@ -67,6 +74,13 @@ fun runServerMode(args: Array<String>) {
         println("已收集上次运行的 JVM 致命错误现场")
     }
     DesktopCore.registerEarlyProviders()
+    val appliedWebDavKeys = applyServerWebDavOverrides(args, PreferenceProviders.get())
+    if (appliedWebDavKeys.isNotEmpty()) {
+        AppLog.put(
+            "Applied server WebDAV config overrides (keys=${appliedWebDavKeys.joinToString(",")})",
+            tag = TAG,
+        )
+    }
     DesktopCore.registerRestProviders()
     registerDesktopProviderGraph(DesktopWindowHandle())
     runBlocking {
