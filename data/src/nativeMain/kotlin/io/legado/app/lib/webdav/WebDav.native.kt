@@ -411,6 +411,18 @@ actual open class WebDav actual constructor(
         }.getOrThrow()
     }
 
+    @Throws(WebDavException::class, CancellationException::class)
+    internal actual suspend fun downloadIfPresent(): ByteArray? = withContext(Dispatchers.Default) {
+        val url = httpUrl ?: throw WebDavException("Invalid WebDAV download URL")
+        val response = webDavClient.get(url) {
+            header(authorization.name, authorization.data)
+            header(HttpHeaders.CacheControl, "no-cache")
+        }
+        if (response.status.value == 404) return@withContext null
+        checkResult(response)
+        response.bodyAsBytes()
+    }
+
     /**
      * 上传文件(本地路径)
      *

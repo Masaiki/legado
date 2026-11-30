@@ -2358,31 +2358,35 @@ class ReadBookViewModelShared(
      */
     fun syncProgressOnBookOpen(book: Book, isSameBook: Boolean) {
         if (isSameBook && ReadBookPlatforms.get().isReadAloudRun) return
-        if (book.isNotShelf) return
+        if (AppConst.JS_PLATFORM != "ios" &&
+            !PreferenceProviders.get().getBoolean(PreferKey.syncBookProgressPlus, false)
+        ) return
         pullCloudProgress(book)
     }
 
-    /**
-     * 打开书时拉取云进度并三路比对（原版 BaseReadViewModel.syncProgress）：
-     * - 云端无进度或本地较新 → 上传本地进度
-     * - 云端较新 → 发 [ReadBookEvents.newProgressConfirm] 确认事件（replay=1），
-     *   UI 弹窗后由 [confirmSyncProgress] / [dismissSyncProgress] 收尾
-     * - 相等 → 无操作（原版 syncSuccessAction 仅手动菜单路径使用）
-     *
-     * 网络/解析失败 [AppWebDavShared.getBookProgress] 内部已捕获返回 null（与当前 app 端
-     * AppWebDav.getBookProgress 委托实现同语义），走上传分支由上传自身的失败捕获兜底。
-     */
+    fun syncProgressOnResume() {
+        // 首次进入由打开书的入口负责，恢复时只查询已显示的书。
+        val snapshot = currentProgressSnapshot() ?: return
+        pullCloudProgress(snapshot.book)
+    }
+
+    private var cloudProgressJob: Job? = null
+
+    /** 打开或恢复阅读时只拉取，云端位置超前时复用原有确认框。 */
     private fun pullCloudProgress(book: Book) {
-        ChapterProgressStore.pullCloud(
-            scope = contentScope,
-            book = book,
-            enabled = if (AppConst.JS_PLATFORM == "ios") {
-                AppConfigProviders.get().syncBookProgress
-            } else {
-                PreferenceProviders.get().getBoolean(PreferKey.syncBookProgressPlus, false)
-            },
-            onNewProgress = { ReadBookEvents.postConfirmNewProgress(it) },
-        )
+        cloudProgressJob?.cancel()
+        if (book.isNotShelf || !AppConfigProviders.get().syncBookProgress) return
+        cloudProgressJob = contentScope.launch {
+            val cloud = AppWebDavShared.getBookProgress(book) ?: return@launch
+            if (!AppConfigProviders.get().syncBookProgress || readBook.book.value !== book) return@launch
+            val local = BookProgress(book).copy(
+                durChapterIndex = readBook.durChapterIndex.value,
+                durChapterPos = readBook.durChapterPos.value,
+            )
+            if (cloud.compareReadingPosition(local) > 0) {
+                ReadBookEvents.postConfirmNewProgress(cloud)
+            }
+        }
     }
 
     /**
@@ -2452,8 +2456,7 @@ class ReadBookViewModelShared(
      *
      * [pageCleanup] 是页面侧与实例同寿命的收尾（摘注册表/补传进度/取消 UI scope）。
      *
-     * 落库上传不在这里做：[uploadProgress] 每次调用都是一次真实 WebDav PUT（无去重/节流，
-     * 见 AppWebDavShared.uploadBookProgress），由宿主按"活跃期结束"调一次即可。
+     * 落库上传由宿主在每个活跃期结束时触发，是否需要 PUT 由云端进度比对决定。
      */
     fun onCleared(pageCleanup: () -> Unit) {
         val handedOver = if (ReadBookPlatforms.get().isReadAloudRun) {

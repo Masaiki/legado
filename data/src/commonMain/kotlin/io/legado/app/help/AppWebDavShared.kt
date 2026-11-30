@@ -45,7 +45,6 @@ import io.legado.app.utils.GSON
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import io.legado.app.utils.fromJsonObject
-import io.legado.app.utils.isJson
 import io.legado.app.utils.isNetworkAvailable
 import io.legado.app.utils.normalizeFileName
 import io.legado.app.utils.replaceReservedChar
@@ -666,25 +665,34 @@ object AppWebDavShared {
      * @param book 书籍实体
      * @param toast 是否在失败时 toast (false 时只 AppLog.put)
      * @param onSuccess 上传成功回调 (供 UI 刷新等)
+     * @param checkCloud 正文自动上传前先比对云端进度
      */
     suspend fun uploadBookProgress(
         book: Book,
         toast: Boolean = false,
-        onSuccess: (() -> Unit)? = null
+        onSuccess: (() -> Unit)? = null,
+        checkCloud: Boolean = false,
     ) {
         val auth = authorization ?: return
         if (!AppConfigProviders.get().syncBookProgress) return
         if (!isNetworkAvailable()) return
         try {
             val bookProgress = BookProgress(book)
-            val json = GSON.toJson(bookProgress)
             val url = getProgressUrl(book.name, book.author)
-            WebDav(url, auth, dynamicAuth).upload(json.encodeToByteArray(), "application/json")
+            val webDav = WebDav(url, auth, dynamicAuth)
+            if (checkCloud) {
+                val cloud = readProgress(webDav)
+                if (!AppConfigProviders.get().syncBookProgress ||
+                    !canUploadReadingProgress(bookProgress, cloud)
+                ) return
+            }
+            val json = GSON.toJson(bookProgress)
+            webDav.upload(json.encodeToByteArray(), "application/json")
             book.syncTime = systemCurrentTimeMillis()
             onSuccess?.invoke()
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            AppLog.put("上传进度失败\n${e.message}", e, toast)
+            AppLog.put("WebDAV progress upload failed\n${e.message}", e, toast)
         }
     }
 
@@ -723,19 +731,18 @@ object AppWebDavShared {
      */
     suspend fun getBookProgress(book: Book): BookProgress? {
         val url = getProgressUrl(book.name, book.author)
-        kotlin.runCatching {
+        return runCatching {
             val auth = authorization ?: return null
-            WebDav(url, auth, dynamicAuth).download().let { byteArray ->
-                val json = byteArray.decodeToString()
-                if (json.isJson()) {
-                    return GSON.fromJsonObject<BookProgress>(json).getOrNull()
-                }
-            }
+            readProgress(WebDav(url, auth, dynamicAuth))
         }.onFailure {
             currentCoroutineContext().ensureActive()
-            AppLog.put("获取书籍进度失败\n${it.message}", it)
-        }
-        return null
+            AppLog.put("WebDAV progress download failed\n${it.message}", it)
+        }.getOrNull()
+    }
+
+    private suspend fun readProgress(webDav: WebDav): BookProgress? {
+        val json = webDav.downloadIfPresent()?.decodeToString() ?: return null
+        return GSON.fromJsonObject<BookProgress>(json).getOrThrow()
     }
 
     /**
@@ -826,3 +833,9 @@ object AppWebDavShared {
         }
     }
 }
+
+/** 已有云进度时只接受向前推进，并保留时间更新的云端记录。 */
+internal fun canUploadReadingProgress(local: BookProgress, cloud: BookProgress?): Boolean =
+    cloud == null || (
+        local.compareReadingPosition(cloud) > 0 && local.durChapterTime >= cloud.durChapterTime
+    )

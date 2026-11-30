@@ -220,7 +220,7 @@ object ChapterProgressStore {
      */
     suspend fun uploadSaved(bookUrl: String) {
         postEvent(EventBus.UP_BOOKSHELF, bookUrl)
-        uploadAwait(bookUrl)
+        uploadAwait(bookUrl, checkCloud = true)
     }
 
     /**
@@ -229,13 +229,13 @@ object ChapterProgressStore {
      * 跨网络期间新进度/目录可能已写库, 回写只 PATCH syncTime 单列, 不用上传前读到的
      * 整行覆盖。失败只记日志: 上传是尽力而为, 不该把宿主协程 (音频侧 = Service 生命周期) 拖死。
      */
-    suspend fun uploadAwait(bookUrl: String) = uploadMutex.withLock {
+    suspend fun uploadAwait(bookUrl: String, checkCloud: Boolean = false) = uploadMutex.withLock {
         runCatching {
             val bookDao = AppDbProviders.get().bookDao
             val fresh = bookDao.getBook(bookUrl) ?: return@withLock
             val syncTimeBefore = fresh.syncTime
             // 内部已守卫 syncBookProgress / authorization, 成功时写 fresh.syncTime
-            AppWebDavShared.uploadBookProgress(fresh)
+            AppWebDavShared.uploadBookProgress(fresh, checkCloud = checkCloud)
             currentCoroutineContext().ensureActive()
             if (fresh.syncTime != syncTimeBefore) {
                 bookDao.upSyncTime(fresh.bookUrl, fresh.syncTime)

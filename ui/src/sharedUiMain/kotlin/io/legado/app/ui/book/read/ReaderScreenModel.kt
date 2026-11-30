@@ -1372,7 +1372,7 @@ class ReaderScreenModel(
         ReadTimeRecorder.endImmediately(ReadTimeRecorder.Source.READ_BOOK)
         viewModel.onCleared(pageCleanup = {
             ActiveReadBookRegistry.detach(readBook)
-            // 同一已生效内容本活跃期已上传过就不再上传: 每次上传都是一次真实 WebDav PUT。
+            // 同一已生效内容本活跃期已安排同步则跳过重复查询。
             // 宿主整体销毁等没走 [onPause] 的路径在此补一次, 不丢进度
             viewModel.saveProgressOnExit(
                 upload = progressUploadedIdentity != viewModel.publishedIdentity,
@@ -1398,7 +1398,7 @@ class ReaderScreenModel(
 
     /**
      * 本次活跃期已上传进度的内容身份 (null = 未传): [onPause] 上传后置位, [onResume]/换内容重开。
-     * [onCleared] 只在同一已生效内容已传过时跳过重复上传 (进度落库幂等, WebDav PUT 不幂等)。
+     * [onCleared] 跳过同一已生效内容已经安排的同步。
      */
     private var progressUploadedIdentity: BookContentKey? = null
 
@@ -1424,6 +1424,7 @@ class ReaderScreenModel(
             viewModel.setProgress(it)
             readBook.updateWebBookProgress(null)
         }
+        viewModel.syncProgressOnResume()
     }
 
     // region 选中文字动作回调（T1: app/desktop 两端 onReplace/onBookmark/onSearchContent 提为共享）
