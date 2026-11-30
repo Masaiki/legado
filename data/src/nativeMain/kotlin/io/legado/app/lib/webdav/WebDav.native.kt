@@ -411,6 +411,18 @@ actual open class WebDav actual constructor(
         }.getOrThrow()
     }
 
+    @Throws(WebDavException::class, CancellationException::class)
+    internal actual suspend fun downloadIfPresent(): ByteArray? = withContext(Dispatchers.Default) {
+        val url = httpUrl ?: throw WebDavException("Invalid WebDAV download URL")
+        val response = webDavClient.get(url) {
+            header(authorization.name, authorization.data)
+            header(HttpHeaders.CacheControl, "no-cache")
+        }
+        if (response.status.value == 404) return@withContext null
+        checkResult(response)
+        response.bodyAsBytes()
+    }
+
     /**
      * 上传文件(本地路径)
      *
@@ -653,34 +665,29 @@ actual open class WebDav actual constructor(
      * URL 路径解码 (简化版, 替代 jvmAndAndroidMain 的 UrlPathDecoder)。
      *
      * - `+` 不转空格 (与 hutool URLDecoder.decodeForPath 行为一致)
-     * - `%XX` 按 UTF-8 解码 (jvmAndAndroidMain 用 ISO_8859_1, ASCII 场景一致; 非 ASCII 场景为已知降级)
+     * - `%XX` 按 UTF-8 解码，保留未转义的 Unicode 字符
      * - 不合规的 '%' 原样输出
      */
     private fun decodeUrlPath(str: String): String {
         if (str.isEmpty()) return str
-        val result = StringBuilder(str.length)
+        val input = str.encodeToByteArray()
+        val result = Buffer()
         var i = 0
-        while (i < str.length) {
-            val c = str[i]
-            if (c == '%' && i + 2 < str.length) {
-                val h1 = hexDigit(str[i + 1])
-                val h2 = hexDigit(str[i + 2])
+        while (i < input.size) {
+            val c = input[i]
+            if (c == '%'.code.toByte() && i + 2 < input.size) {
+                val h1 = hexDigit(input[i + 1].toInt().toChar())
+                val h2 = hexDigit(input[i + 2].toInt().toChar())
                 if (h1 >= 0 && h2 >= 0) {
-                    result.append(((h1 shl 4) or h2).toChar())
+                    result.writeByte((h1 shl 4) or h2)
                     i += 3
                     continue
                 }
             }
-            result.append(c)
+            result.writeByte(c.toInt())
             i++
         }
-        // 此时 result 内是字节级解码后的字符串 (每 char < 256), 转 UTF-8 字节再解 String
-        // 与 jvmAndAndroidMain 的 UrlPathDecoder.decode(str, UTF_8) 行为对齐
-        val bytes = ByteArray(result.length)
-        for (j in result.indices) {
-            bytes[j] = result[j].code.toByte()
-        }
-        return bytes.decodeToString()
+        return result.readUtf8()
     }
 
     private fun hexDigit(c: Char): Int = when (c) {
