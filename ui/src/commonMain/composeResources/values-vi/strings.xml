@@ -424,8 +424,6 @@
     <string name="btn_default_s">Mặc định</string>
     <string name="main_menu">Menu chính</string>
     <string name="toc_updateing">Đang cập nhật chương</string>
-    <string name="media_button_on_exit_title">Nút tai nghe luôn khả dụng</string>
-    <string name="media_button_on_exit_summary">Nút tai nghe khả dụng ngay cả khi thoát ứng dụng.</string>
     <string name="contributors">Người đóng góp</string>
     <string name="license">Giấy phép</string>
     <string name="other">Khác</string>
@@ -645,8 +643,6 @@
     <string name="upload_book_success">Tải lên thành công</string>
     <string name="upload_to_remote">Tải lên</string>
     <string name="add_remote_book">Sách từ xa</string>
-    <string name="bitmap_cache_size_summary">Kích thước bộ đệm tối đa hiện tại %s MB</string>
-    <string name="bitmap_cache_size">Kích thước bộ đệm bitmap</string>
     <string name="error_decode_bitmap">Giải mã bitmap thất bại</string>
     <string name="error_image_url_empty">URL hình ảnh trống, kiểm tra quy tắc thay thế</string>
     <string name="variable_comment">Mô tả biến (variableComment)</string>
@@ -722,7 +718,6 @@
     <string name="agree">Đồng ý</string>
     <string name="refuse">Từ chối</string>
     <string name="create_folder">Tạo thư mục</string>
-    <string name="allow_drop_down_refresh">Cho phép làm mới bằng cách kéo xuống</string>
     <string name="text_underline">Gạch chân văn bản</string>
     <string name="select_new_source">Chọn nguồn mới</string>
     <string name="select_update_source">Chọn nguồn cập nhật</string>

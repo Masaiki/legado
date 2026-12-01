@@ -423,8 +423,6 @@
     <string name="btn_default_s">Default</string>
     <string name="main_menu">Main menu</string>
     <string name="toc_updateing">Updating Chapters</string>
-    <string name="media_button_on_exit_title">Headset buttons are always available</string>
-    <string name="media_button_on_exit_summary">Headset buttons are available even exit the app.</string>
     <string name="contributors">Contributors</string>
     <string name="license">License</string>
     <string name="other">Other</string>
@@ -641,8 +639,6 @@
     <string name="upload_book_success">Upload Success</string>
     <string name="upload_to_remote">Upload</string>
     <string name="add_remote_book">RemoteBook</string>
-    <string name="bitmap_cache_size_summary">Current cache max size %s MB</string>
-    <string name="bitmap_cache_size">bitmap cache size</string>
     <string name="error_decode_bitmap">Fail to decode bitmap</string>
     <string name="error_image_url_empty">Image url is empty, check replacement rules</string>
     <string name="variable_comment">变量说明(variableComment)</string>
@@ -719,7 +715,6 @@
     <string name="agree">同意</string>
     <string name="refuse">拒绝</string>
     <string name="create_folder">创建文件夹</string>
-    <string name="allow_drop_down_refresh">允许下拉刷新</string>
     <string name="text_underline">文字下划线</string>
     <string name="select_new_source">选中新增源</string>
     <string name="select_update_source">选中更新源</string>

@@ -83,12 +83,16 @@ fun MangaReaderRoute(
     // 目标与定位一起交模型: 换书/同书新定位/同书无定位由模型按冻结内容键分类,
     // 定位统一在目标目录提交后才施加 (未就绪时只暂存最新一次)。
     val contentKey = route.book.contentKey
-    LaunchedEffect(contentKey, route.chapterIndex, route.chapterPos) {
+    LaunchedEffect(
+        contentKey, route.chapterIndex, route.chapterPos,
+        route.tocChapterIndex, route.tocChapterPos,
+    ) {
         screenModel.acceptRouteContent(
             book = route.book,
             key = contentKey,
-            chapterIndex = route.chapterIndex,
-            chapterPos = route.chapterPos,
+            chapterIndex = route.tocChapterIndex ?: route.chapterIndex,
+            chapterPos = route.tocChapterPos ?: route.chapterPos,
+            tocChapter = route.tocChapterIndex != null,
         )
     }
 
@@ -216,6 +220,7 @@ fun MangaReaderRoute(
         currentPage = state.currentPage,
         pageCount = state.pageCount,
         progressPercent = state.progressPercent,
+        centerPage = state.centerPage,
         colorFilterConfig = state.colorFilterConfig,
         grayEnabled = state.grayEnabled,
         footerConfig = state.footerConfig,
@@ -237,11 +242,14 @@ fun MangaReaderRoute(
         },
         onPrevChapter = { screenModel.dispatch(MangaReaderUiEvent.PrevChapter) },
         onNextChapter = { screenModel.dispatch(MangaReaderUiEvent.NextChapter) },
-        onCenterItemChanged = { item, reanchored, batchBookUrl, batchSourceUrl, batchGeneration ->
-            screenModel.onCenterItemChanged(item, reanchored, batchBookUrl, batchSourceUrl, batchGeneration)
+        onCenterItemChanged = { item, reanchored, owner ->
+            screenModel.onCenterItemChanged(item, reanchored, owner)
         },
         onPositionRequestConsumed = { request -> screenModel.onPositionRequestConsumed(request) },
-        onSeekToPage = { screenModel.seekToPage(it) },
+        onSeekToPage = { index, owner ->
+            screenModel.seekToPage(index, owner)
+        },
+        isOwnerCurrent = { screenModel.isOwnerCurrent(it) },
         onRetry = { screenModel.dispatch(MangaReaderUiEvent.Retry) },
         onRefresh = { screenModel.dispatch(MangaReaderUiEvent.Refresh) },
         onOpenToc = onOpenToc,

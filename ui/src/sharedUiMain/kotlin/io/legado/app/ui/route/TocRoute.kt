@@ -33,6 +33,7 @@ import io.legado.app.ui.root.AppRoute
 import io.legado.app.ui.root.RouteEntry
 import io.legado.app.ui.root.OnRouteLifecycle
 import io.legado.app.ui.root.RouteResultPayload
+import io.legado.app.ui.root.TocSelectionKind
 import io.legado.app.ui.root.asBook
 import io.legado.app.ui.root.toReadRoute
 import io.legado.app.ui.widget.dialog.WaitDialog
@@ -62,13 +63,13 @@ fun TocRoute(
         navigator = navigator,
         onBack = { navigator.pop() },
         isTopEntry = backStack.lastOrNull()?.id == entry.id,
-        onOpenChapter = { _, chapterIndex, chapterPos, chapterChanged, _ ->
+        onOpenChapter = { _, chapterIndex, chapterPos, _, selectionKind ->
             if (resultKey != null) {
                 navigator.pop(
                     payload = RouteResultPayload.Toc(
                         chapterIndex = chapterIndex,
                         chapterPos = chapterPos,
-                        chapterChanged = chapterChanged,
+                        selectionKind = selectionKind,
                     )
                 )
             } else {
@@ -114,9 +115,9 @@ fun TocDialogHost(
                     book = book,
                     navigator = navigator,
                     onBack = onDismiss,
-                    // TocContent 回调 5 参 (chapter/index/pos/changed/chapters): 只转发宿主
-                    // 所需的章/index/pos/当次快照, changed 策略由宿主自行保留
-                    onOpenChapter = { chapter, chapterIndex, chapterPos, _, chapters ->
+                    // TocContent 回调 5 参 (chapter/index/pos/chapters/来源): 只转发宿主
+                    // 所需的章/index/pos/当次快照, 来源策略由宿主自行保留
+                    onOpenChapter = { chapter, chapterIndex, chapterPos, chapters, _ ->
                         onOpenChapter(chapter, chapterIndex, chapterPos, chapters)
                     },
                     onTocRegexChanged = onTocRegexChanged,
@@ -150,8 +151,8 @@ fun TocContent(
         chapter: BookChapter?,
         chapterIndex: Int,
         chapterPos: Int,
-        chapterChanged: Boolean,
         chapters: List<BookChapter>,
+        selectionKind: TocSelectionKind,
     ) -> Unit,
     onTocRegexChanged: (book: Book, tocRegex: String) -> Unit = { _, _ -> },
     // 目录页是否栈顶: 非栈顶时搜索返回拦截失效 (防不可见目录页吞掉压栈页面的返回键)
@@ -210,8 +211,8 @@ fun TocContent(
                 onOpenChapter(
                     chapter,
                     chapter.index, 0,
-                    chapter.index != screenModel.state.value.durChapterIndex,
                     screenModel.state.value.chapters,
+                    TocSelectionKind.Chapter,
                 )
             }
 
@@ -303,8 +304,8 @@ fun TocContent(
                 onOpenChapter(
                     screenModel.state.value.chapters.firstOrNull { it.index == bookmark.chapterIndex },
                     bookmark.chapterIndex, bookmark.chapterPos,
-                    false,
                     screenModel.state.value.chapters,
+                    TocSelectionKind.Bookmark,
                 )
             }
 

@@ -198,8 +198,9 @@ fun AudioPlayRoute(
             bookTarget != null -> screenModel.acceptRouteContent(
                 book = bookTarget.book,
                 key = bookTarget.book.contentKey,
-                chapterIndex = bookTarget.chapterIndex,
-                chapterPos = bookTarget.chapterPos,
+                chapterIndex = bookTarget.tocChapterIndex ?: bookTarget.chapterIndex,
+                chapterPos = bookTarget.tocChapterPos ?: bookTarget.chapterPos,
+                tocChapter = bookTarget.tocChapterIndex != null,
             )
 
             directTarget != null -> screenModel.acceptDirect(directTarget)
@@ -622,6 +623,7 @@ fun AudioPlayRoute(
                         // 章节变 → skipTo(index, 0); 同章 → skipTo 重开
                         // 越界 (如模拟追读锁定章节) 时保持面板打开允许重选
                         // (对照原版 TocActivity 返回后用户仍停留在目录页可重选)
+                        // 来源参数忽略: 播放器内面板不经 Toc payload 回传
                         if (index in 0..<AudioPlayShared.simulatedChapterSize) {
                             panelKind = null
                             AudioPlayShared.skipTo(index, 0)

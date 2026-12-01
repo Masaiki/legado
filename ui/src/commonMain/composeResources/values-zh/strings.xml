@@ -353,10 +353,9 @@
     <string name="web_service_wake_lock">WebService唤醒锁</string>
     <string name="web_service_wake_lock_summary">开启web服务的时候启用唤醒锁,有些手机开启唤醒锁会被杀后台</string>
     <string name="predictive_back_title">预测式返回手势</string>
-    <string name="predictive_back_summary">从屏幕边缘滑动返回时页面跟着手指移动（Android 14 及以上），松手后按位移与速度决定是否返回；关闭后改为按下即判定。</string>
+    <string name="predictive_back_summary">Android 14 及以上生效。</string>
     <string name="user_agent">用户代理</string>
     <string name="threads_num_title">更新和搜索线程数（太多会卡顿）</string>
-    <string name="bitmap_cache_size">图片绘制缓存</string>
     <string name="clear_cache">清理缓存</string>
     <string name="clear_cache_summary">清除已下载书籍和字体缓存</string>
     <string name="clear_webview_data">清除 WebView 数据</string>
@@ -482,8 +481,6 @@
     <string name="pt_auto_refresh">自动刷新</string>
     <string name="click_book_open_read">点击书籍按类型直达</string>
     <string name="click_book_open_read_summary">在首页、搜索、发现里点击书籍时跳过详情直接进对应界面（视频→播放页、RSS→阅读页，搜索与发现里的音频书→音频页）；长按仍进详情。</string>
-    <string name="media_button_on_exit_title">全程响应耳机按键</string>
-    <string name="media_button_on_exit_summary">即使退出软件也响应耳机按键</string>
     <string name="read_aloud_by_media_button_title">耳机按键启动朗读</string>
     <string name="read_aloud_by_media_button_summary">通过耳机按键来启动朗读</string>
     <string name="auto_next_page">自动翻页</string>
@@ -767,7 +764,6 @@
     <string name="variable_empty">暂无变量</string>
     <string name="group_edit">编辑分组</string>
     <string name="group_add">添加分组</string>
-    <string name="allow_drop_down_refresh">允许下拉刷新</string>
     <string name="book_sort_default">默认</string>
     <string name="book_sort_reading_time">按阅读时间</string>
     <string name="book_sort_update_time">按更新时间</string>
@@ -1350,7 +1346,6 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="bg_alpha">背景透明度</string>
     <string name="bg_color">背景颜色</string>
     <string name="bg_image">背景图片</string>
-    <string name="bitmap_cache_size_summary">当前最大缓存 %s MB</string>
     <string name="book_info_edit">书籍信息编辑</string>
     <string name="book_tree_uri_s">从其它应用打开的书籍保存位置</string>
     <string name="book_url">书籍地址</string>

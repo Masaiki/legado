@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.view.KeyEvent
 import io.legado.app.constant.EventBus
-import io.legado.app.help.LifecycleHelp
 import io.legado.app.help.config.AppConfig
 import io.legado.app.model.AudioPlay
 import io.legado.app.model.ReadAloud
@@ -123,11 +122,10 @@ class MediaButtonReceiver : BroadcastReceiver() {
                 AppNavigatorProviders.getOrNull()?.currentRoute is AppRoute.Reader ->
                     ReadBookEvents.postMediaButton(true)
 
-                else -> if (AppConfig.mediaButtonOnExit || LifecycleHelp.activitySize() > 0 || !isMediaKey) {
+                else -> {
                     ReadAloud.upReadAloudClass()
-                    // 无活动阅读页时从最近阅读的书无头准备正文并起朗读 (对照原版 else 分支的
-                    // lastReadBook → initData + clearTextChapter + loadContent{readAloud}, 不打开阅读页);
-                    // 阅读实例已挂接时由它接手开播/交页面切换
+                    // 无活动阅读页时从"最近媒体播放"记录的书无头起播 (朗读或有声书),
+                    // 不打开阅读页; 阅读实例已挂接时由它接手开播/交页面切换
                     HeadlessReadAloud.start()
                 }
             }

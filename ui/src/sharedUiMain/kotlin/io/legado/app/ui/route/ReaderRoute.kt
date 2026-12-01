@@ -296,14 +296,18 @@ fun ReaderRoute(
     // 门槛按可用性做 key, 窗口 resize 只改尺寸本身, 不重发目标/定位。
     val contentKey = route.book.contentKey
     val textAreaReady = textAreaSize != null
-    LaunchedEffect(contentKey, route.chapterIndex, route.chapterPos, textAreaReady) {
+    LaunchedEffect(
+        contentKey, route.chapterIndex, route.chapterPos,
+        route.tocChapterIndex, route.tocChapterPos, textAreaReady,
+    ) {
         if (!textAreaReady) return@LaunchedEffect
         screenModel.acceptRouteContent(
             book = book,
             key = contentKey,
-            chapterIndex = route.chapterIndex,
-            chapterPos = route.chapterPos,
+            chapterIndex = route.tocChapterIndex ?: route.chapterIndex,
+            chapterPos = route.tocChapterPos ?: route.chapterPos,
             isSearchBook = route.book is BookRef.Search,
+            tocChapter = route.tocChapterIndex != null,
         )
     }
 

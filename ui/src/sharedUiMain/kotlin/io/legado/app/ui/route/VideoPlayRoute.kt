@@ -50,6 +50,7 @@ import io.legado.app.ui.root.RouteResultPayload
 import io.legado.app.ui.root.RouteResults
 import io.legado.app.ui.root.ScreenModelStore
 import io.legado.app.ui.root.asBook
+import io.legado.app.ui.root.contentKey
 import io.legado.app.ui.root.toRouteRef
 import io.legado.app.utils.format
 import kotlinx.coroutines.flow.combine
@@ -114,12 +115,16 @@ fun VideoPlayRoute(
     // 按完整播放目标接纳内容 (单页复用后同一模型换目标): 同一本书/同一媒体输入不重装,
     // 同书新章/位置走轻量定位, 另一书/来源变化/直投↔书/地址或请求头或 mime 变化走完整交接。
     // 键里不带 Book 对象: Book 是可变实体, 同一本书加载后字段会变 (会误触发重装)。
-    LaunchedEffect(route.playTarget, route.chapterIndex, route.chapterPos) {
+    LaunchedEffect(
+        route.playTarget, route.chapterIndex, route.chapterPos,
+        route.tocChapterIndex, route.tocChapterPos,
+    ) {
         screenModel.acceptRouteTarget(
             target = route.playTarget,
-            chapterIndex = route.chapterIndex,
-            chapterPos = route.chapterPos,
+            chapterIndex = route.tocChapterIndex ?: route.chapterIndex,
+            chapterPos = route.tocChapterPos ?: route.chapterPos,
             isSearchBook = route.book is BookRef.Search,
+            tocChapter = route.tocChapterIndex != null,
         )
     }
 
@@ -137,24 +142,12 @@ fun VideoPlayRoute(
         navigator.resultsFor(entry.id).collect { result ->
             when (result.key) {
                 RouteResults.TOC -> {
-                    // 目录/书签回传章节定位: 写回 Book + 落库 + 加载章节 (对照 app openChapter)
+                    // 目录/书签回传当前书章位并加载章节 (保留本页原有进度保存时点)
                     (result.payload as? RouteResultPayload.Toc)?.let { toc ->
-                        screenModel.shared.curBook?.let { book ->
-                            scope.launch {
-                                // 先持久化 chapterIndex/chapterPos (写 Book + DB + Preference)
-                                screenModel.shared.applyChapterOverride(
-                                    book, toc.chapterIndex, toc.chapterPos
-                                )
-                                // 再加载章节并指定起播位置 (persistProgress=false 避免覆盖刚写入的
-                                // durChapterPos; 位置必须随 loadChapter 显式传，上一版只写库、
-                                // 装载端不读 → 书签/目录的“跳到 xx 秒”对视频完全失效)
-                                screenModel.shared.loadChapter(
-                                    toc.chapterIndex,
-                                    persistProgress = false,
-                                    seekPositionMs = toc.chapterPos.coerceAtLeast(0).toLong(),
-                                )
-                            }
-                        }
+                        // 本页目录/书签回传是用户显式章节选择: 与选集点击同源登记 carrier
+                        // 后走既有 loadChapter 注册 (接受即取消在飞 initJob); persistProgress=
+                        // false 避免覆盖刚写入的 durChapterPos, 负值 = 片尾编码原样保留
+                        screenModel.onRouteChapterSelected(toc.chapterIndex, toc.chapterPos)
                     }
                 }
 
