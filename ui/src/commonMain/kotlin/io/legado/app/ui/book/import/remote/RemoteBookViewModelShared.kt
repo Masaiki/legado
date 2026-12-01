@@ -101,7 +101,7 @@ class RemoteBookViewModelShared(
     private val _currentPath = MutableStateFlow<String?>(null)
     val currentPath: StateFlow<String?> = _currentPath.asStateFlow()
 
-    private val _isLoading = MutableStateFlow(false)
+    private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
     private val _error = MutableStateFlow<String?>(null)
@@ -145,6 +145,9 @@ class RemoteBookViewModelShared(
     /** 服务器初始化请求序号: 迟到的旧解析结果不得覆盖后选的服务器。 */
     private var initRequestSeq = 0L
 
+    // 从进入页面到配置解析完成都属于加载阶段，期间刷新由初始化完成后的列表请求接手。
+    private var isInitializing = true
+
     /**
      * 初始化 WebDav 配置 (对照 app VM initData)。
      *
@@ -158,6 +161,9 @@ class RemoteBookViewModelShared(
      */
     fun initData(onSuccess: () -> Unit) {
         val requestSeq = ++initRequestSeq
+        isInitializing = true
+        ++listGeneration
+        _isLoading.value = true
         scope.launch(IoDispatcher) {
             try {
                 val connection = connectionProvider.resolve()
@@ -179,18 +185,17 @@ class RemoteBookViewModelShared(
                     // 避免用连接里那份固定 Authorization 直接发送
                     authProvider = connection.authProvider
                         ?: AppWebDavShared.authProvider.takeIf { connection.isDefaultWebdav }
-                    // 换了服务器即换掉本目录: 旧代次的在途请求不得再发布
-                    ++listGeneration
+                    isInitializing = false
                     batchShelfMarks.clear()
                     onSuccess()
                 }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 AppLog.put("初始化webDav出错\n${e.message}", e)
-                Toasters.get().toast("初始化webDav出错:${e.message}")
                 withContext(mainDispatcher) {
                     // 解析失败不能继续把上一台服务器的连接与目录当成本次选择的连接
                     if (requestSeq != initRequestSeq) return@withContext
+                    isInitializing = false
                     authorization = null
                     rootBookUrl = null
                     serverID = null
@@ -202,9 +207,9 @@ class RemoteBookViewModelShared(
                     _dirDepth.value = 0
                     lastLoadedPath = null
                     sourceItems = emptyList()
-                    ++listGeneration
                     _isLoading.value = false
                     publishItems()
+                    Toasters.get().toast("初始化webDav出错:${e.message}")
                 }
             }
         }
@@ -220,6 +225,7 @@ class RemoteBookViewModelShared(
      */
     fun loadPath(path: String?, useCache: Boolean = true) {
         scope.launch(mainDispatcher) {
+            if (isInitializing) return@launch
             // 串行域: 连接身份/目标/代次在同一段内取定, 换掉本目录状态
             val auth = authorization
             val rootUrl = rootBookUrl

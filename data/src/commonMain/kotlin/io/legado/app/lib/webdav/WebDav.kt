@@ -1,6 +1,7 @@
 package io.legado.app.lib.webdav
 
 import io.legado.app.utils.InputStream
+import okio.Buffer
 import okio.BufferedSource
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -125,3 +126,26 @@ expect open class WebDav(
 
 /** WebDav 上传默认 Content-Type; top-level const 以便 expect 默认参数引用 */
 const val DEFAULT_CONTENT_TYPE: String = "application/octet-stream"
+
+/** 解码路径中的 %XX 字节，保留未转义的 Unicode、加号和不合法的百分号序列。 */
+internal fun decodeWebDavUrlPath(path: String): String {
+    if ('%' !in path) return path
+    val input = path.encodeToByteArray()
+    val output = Buffer()
+    var index = 0
+    while (index < input.size) {
+        val byte = input[index].toInt()
+        if (byte == '%'.code && index + 2 < input.size) {
+            val high = input[index + 1].toInt().toChar().digitToIntOrNull(16)
+            val low = input[index + 2].toInt().toChar().digitToIntOrNull(16)
+            if (high != null && low != null) {
+                output.writeByte((high shl 4) or low)
+                index += 3
+                continue
+            }
+        }
+        output.writeByte(byte)
+        index++
+    }
+    return output.readUtf8()
+}
