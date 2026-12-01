@@ -762,7 +762,15 @@ object AppWebDavShared {
         onSyncEqual: (() -> Unit)? = null,
     ) {
         if (!manual && !AppConfigProviders.get().syncBookProgress) return
-        val progress = getBookProgress(book)
+        val auth = authorization ?: return
+        // 读取失败 (超时/网络异常/JSON 无效) 不能当成"云端无记录"去上传, 否则会用本地旧进度覆盖云端
+        val progress = runCatching {
+            readProgress(WebDav(getProgressUrl(book.name, book.author), auth, dynamicAuth))
+        }.getOrElse {
+            currentCoroutineContext().ensureActive()
+            AppLog.put("WebDAV progress download failed, sync skipped\n${it.message}", it, manual)
+            return
+        }
         if (progress == null || progress.durChapterIndex < book.durChapterIndex ||
             (progress.durChapterIndex == book.durChapterIndex && progress.durChapterPos < book.durChapterPos)
         ) {
