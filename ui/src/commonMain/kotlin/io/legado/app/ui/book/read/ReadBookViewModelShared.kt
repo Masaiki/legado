@@ -1,6 +1,5 @@
 package io.legado.app.ui.book.read
 
-import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
@@ -2295,7 +2294,6 @@ class ReadBookViewModelShared(
     private var lastShownChapterUrl: String? = null
 
     private fun syncProgressOnChapterShown() {
-        if (AppConst.JS_PLATFORM != "ios") return
         val chapterUrl = readBook.activeChapterUrl ?: return
         val previous = lastShownChapterUrl
         lastShownChapterUrl = chapterUrl
@@ -2369,9 +2367,7 @@ class ReadBookViewModelShared(
      */
     fun syncProgressOnBookOpen(book: Book, isSameBook: Boolean) {
         if (isSameBook && ReadBookPlatforms.get().isReadAloudRun) return
-        if (AppConst.JS_PLATFORM != "ios" &&
-            !PreferenceProviders.get().getBoolean(PreferKey.syncBookProgressPlus, false)
-        ) return
+        // 基础「同步阅读进度」即在开书时拉取比对 (原版 Android 开书同样走基础开关), 各端一致
         pullCloudProgress(book)
     }
 
