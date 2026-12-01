@@ -73,7 +73,7 @@ import okio.BufferedSource
  * - `lastModify` 解析用纯 Kotlin 实现 (Howard Hinnant days_from_civil 反算),
  *   与 jvmAndAndroidMain 的 java.time + iOS 端的 NSDateFormatter 行为等价
  * - URL 路径解码: jvmAndAndroidMain 用 UrlPathDecoder (字节级 %XX 解码, jvm 专属);
- *   nativeMain 用 [decodeUrlPath] 简化版 (UTF-8 解码, ASCII 场景一致)
+ *   nativeMain 用 [decodeWebDavUrlPath] 解码 UTF-8 路径
  * - Auth header 在每个请求手动添加 (与 jvmAndAndroidMain 的 Interceptor 行为对齐),
  *   不依赖 Ktor Auth 插件 (避免 realm 过滤等差异)
  *
@@ -238,7 +238,7 @@ actual open class WebDav actual constructor(
         for (element in elements) {
             //依然是优化支持 caddy 自建的 WebDav ，其目录后缀都为“/”, 所以删除“/”的判定，不然无法获取该目录项
             val href = element.findNS("href", ns)[0].text()
-            val hrefDecode = decodeUrlPath(href)
+            val hrefDecode = decodeWebDavUrlPath(href)
             val fileName = hrefDecode.removeSuffix("/").substringAfterLast("/")
             val webDavFile: WebDav
             try {
@@ -248,7 +248,7 @@ actual open class WebDav actual constructor(
                 val displayName = element
                     .findNS("displayname", ns)
                     .firstOrNull()?.text()?.takeIf { it.isNotEmpty() }
-                    ?.let { decodeUrlPath(it) } ?: fileName
+                    ?.let { decodeWebDavUrlPath(it) } ?: fileName
                 val contentType = element
                     .findNS("getcontenttype", ns)
                     .firstOrNull()?.text().orEmpty()
@@ -661,41 +661,6 @@ actual open class WebDav actual constructor(
         return era.toLong() * 146_097 + doe - 719_468
     }
 
-    /**
-     * URL 路径解码 (简化版, 替代 jvmAndAndroidMain 的 UrlPathDecoder)。
-     *
-     * - `+` 不转空格 (与 hutool URLDecoder.decodeForPath 行为一致)
-     * - `%XX` 按 UTF-8 解码，保留未转义的 Unicode 字符
-     * - 不合规的 '%' 原样输出
-     */
-    private fun decodeUrlPath(str: String): String {
-        if (str.isEmpty()) return str
-        val input = str.encodeToByteArray()
-        val result = Buffer()
-        var i = 0
-        while (i < input.size) {
-            val c = input[i]
-            if (c == '%'.code.toByte() && i + 2 < input.size) {
-                val h1 = hexDigit(input[i + 1].toInt().toChar())
-                val h2 = hexDigit(input[i + 2].toInt().toChar())
-                if (h1 >= 0 && h2 >= 0) {
-                    result.writeByte((h1 shl 4) or h2)
-                    i += 3
-                    continue
-                }
-            }
-            result.writeByte(c.toInt())
-            i++
-        }
-        return result.readUtf8()
-    }
-
-    private fun hexDigit(c: Char): Int = when (c) {
-        in '0'..'9' -> c.code - '0'.code
-        in 'a'..'f' -> c.code - 'a'.code + 10
-        in 'A'..'F' -> c.code - 'A'.code + 10
-        else -> -1
-    }
 
     /** 兼容 jvmAndAndroidMain checkResult 中 ${url} 引用 (java.net.URL toString) */
     private val url: String get() = httpUrl ?: path
