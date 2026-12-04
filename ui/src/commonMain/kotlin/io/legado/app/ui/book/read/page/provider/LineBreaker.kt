@@ -21,6 +21,8 @@ import io.legado.app.ui.book.read.page.provider.LineBreaker.Companion.PRE_PANC_C
  * - **中文禁则表** [POST_PANC_CHARS] / [PRE_PANC_CHARS]：补 ICU 按通用规则允许、中文版面却不接受的
  *   位置（实测 ICU 允许 `—` `～` `·` `>` 落行首、`<` 落行尾），并补 clreq 6.1.1 basic/GB 法
  *   点名的**分隔号**（`/` `／` 禁行首、禁行尾）。
+ * - **LB19a 补点**（[isEastAsianQuoteBreak]）：旧版 ICU 不允许在汉字与弯引号之间断行，
+ *   按 Unicode 15.1 规则在 ICU 表上补回这些断点，使各平台断行不随 ICU 版本变化。
  *
  * 交集口径下两张表的禁则同时生效，且保留 ICU 的词边界与超出自研表的字符覆盖。平台拿不到 ICU 断点时
  * （[TextMeasurer.lineBreakOpportunities] 返回 null，如单测用的 [SimpleTextMeasurer]）退化为只用
@@ -200,11 +202,52 @@ class LineBreaker(
                 zhAllows
             } else {
                 while (op < opportunities.size && opportunities[op] < offset) op++
-                zhAllows && op < opportunities.size && opportunities[op] == offset
+                zhAllows && (
+                    (op < opportunities.size && opportunities[op] == offset) ||
+                        isEastAsianQuoteBreak(cluster)
+                    )
             }
             offset += words[cluster].length
         }
         return flags
+    }
+
+    /**
+     * UAX#14 LB19a（Unicode 15.1）：弯引号两侧都是东亚宽字符时允许断行 —— 开引号 `“‘` 之前、
+     * 闭引号 `”’` 之后。旧版 ICU 只有 LB19（弯引号两侧一律禁断），会把「口，“不」「了。”宋」
+     * 粘成整块下移，前一行被两端对齐拉出大字距；skiko 内置的 ICU 即属此类。此处补齐新规则，
+     * 使断行不随平台 ICU 版本变化。引号自身的禁行首/禁行尾仍由中文禁则表约束。
+     */
+    private fun isEastAsianQuoteBreak(cluster: Int): Boolean {
+        val before = words[cluster - 1]
+        val current = words[cluster]
+        return when {
+            current == "“" || current == "‘" ->
+                cluster + 1 < words.size && isEastAsian(before) && isEastAsian(words[cluster + 1])
+
+            before == "”" || before == "’" ->
+                cluster >= 2 && isEastAsian(words[cluster - 2]) && isEastAsian(current)
+
+            else -> false
+        }
+    }
+
+    /** 簇首码点是否属东亚宽字符（UAX#11 W/F/H，LB19a 的 `$EastAsian`；近似按区段判断）。 */
+    private fun isEastAsian(cluster: String): Boolean {
+        if (cluster.isEmpty()) return false
+        val c = cluster[0]
+        if (c.isHighSurrogate()) {
+            // 补充平面只有 CJK 扩展区 (U+20000..U+3FFFD) 计入
+            return c in '\uD840'..'\uD8BF'
+        }
+        return c in '\u1100'..'\u115F' || // 谚文字母
+            c in '\u2E80'..'\u303E' || // CJK 部首 ~ CJK 符号与标点（不含 U+303F 半宽空格）
+            c in '\u3041'..'\uA4CF' || // 假名、注音、CJK 统一表意文字、彝文
+            c in '\uAC00'..'\uD7A3' || // 谚文音节
+            c in '\uF900'..'\uFAFF' || // CJK 兼容表意文字
+            c in '\uFE30'..'\uFE4F' || // CJK 兼容形式
+            c in '\uFF00'..'\uFF60' || // 全角 ASCII / 全角标点
+            c in '\uFFE0'..'\uFFE6' // 全角符号
     }
 
     /**
