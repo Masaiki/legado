@@ -19,6 +19,8 @@ import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.storage.BackupFileOps
 import io.legado.app.help.tts.OneShotTts
+import io.legado.app.help.tts.edge.BuiltInEdgeTts
+import io.legado.app.ui.book.read.config.EdgeVoiceDialog
 import io.legado.app.ui.book.read.config.ReadAloudConfigScreen
 import io.legado.app.ui.book.read.config.SpeakEngineDialog
 import io.legado.app.ui.compose.component.AppDialogScaffold
@@ -44,6 +46,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.aloud_config
+import legado.ui.generated.resources.edge_tts
 import legado.ui.generated.resources.system_tts
 import org.jetbrains.compose.resources.stringResource
 
@@ -105,6 +108,7 @@ private fun ReadAloudConfigContent(
     }
     var showSpeakEngineDialog by remember { mutableStateOf(false) }
     var showTtsUrlInput by remember { mutableStateOf(false) }
+    var showEdgeVoiceDialog by remember { mutableStateOf(false) }
 
     // 朗读试听器 (行/编辑器测试共用; 关闭对话框时停声)
     // 一次性朗读器 (行/编辑器试听共用, 强制指定引擎不走配置; 关闭对话框时停声)
@@ -121,11 +125,13 @@ private fun ReadAloudConfigContent(
     }
 
     val systemTtsStr = stringResource(Res.string.system_tts)
+    val edgeTtsStr = stringResource(Res.string.edge_tts)
     // 朗读引擎摘要 (对照 app 端 ReadAloudConfigDialog.speakEngineSummary)
-    val speakEngineSummary = remember(engines, selectedEngineUrl, systemTtsStr) {
+    val speakEngineSummary = remember(engines, selectedEngineUrl, systemTtsStr, edgeTtsStr) {
         val url = selectedEngineUrl
         when {
             url.isNullOrBlank() -> systemTtsStr
+            url == BuiltInEdgeTts.ID.toString() && BuiltInEdgeTts.available -> edgeTtsStr
             // 对照 app 端 StringUtils.isNumeric(ttsEngine) → appDb.httpTTSDao.getName(id)
             url.toLongOrNull() != null ->
                 engines.firstOrNull { it.id.toString() == url }?.name ?: systemTtsStr
@@ -186,7 +192,14 @@ private fun ReadAloudConfigContent(
                 pushExportDispatch("httpTts.json", GSON.toJson(engines), "application/json")
             },
             onDismiss = { showSpeakEngineDialog = false },
+            onEdgeVoice = if (BuiltInEdgeTts.available) {
+                { showEdgeVoiceDialog = true }
+            } else null,
         )
+    }
+
+    if (showEdgeVoiceDialog) {
+        EdgeVoiceDialog(onDismiss = { showEdgeVoiceDialog = false })
     }
 
     // 在线导入 URL 输入 (历史记录键对照原版 ttsUrlKey)

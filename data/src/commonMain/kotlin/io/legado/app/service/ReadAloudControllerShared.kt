@@ -14,6 +14,8 @@ import io.legado.app.help.tts.TtsEngineProvider
 import io.legado.app.help.tts.TtsProgressListener
 import io.legado.app.help.tts.TtsProgressListenerToken
 import io.legado.app.help.tts.resolveHttpTtsChannel
+import io.legado.app.help.tts.configuredTtsSpeechRate
+import io.legado.app.help.tts.edge.BuiltInEdgeTts
 import io.legado.app.model.ActiveReadAloudHostPorts
 import io.legado.app.model.ActiveReadBookRegistry
 import kotlinx.atomicfu.atomic
@@ -814,7 +816,7 @@ class ReadAloudControllerShared(
      * 完整源配置及 speakText/speakSpeed 经 setRequest 交给平台，prepare 后经
      * [httpTtsProgressListener] 触发 play。
      *
-     * [route] 由调用点从 [httpRoute] 一次取来: 源配置/播放器/语速必须来自同一份快照, 否则会拿
+     * [route] 保持源配置与播放器来自同一份快照。Edge 按提交本段时的有效设置合成。否则可能拿
      * 新配置去配旧播放器 (或反之), 提交失败被误报成"未注册 HttpTTS 播放器"。
      */
     /** 请求代次；异步 URL 求值完成时只允许当前代次提交给播放器。 */
@@ -827,7 +829,8 @@ class ReadAloudControllerShared(
             if (generation != requestGeneration.value || _state.value != ReadAloudState.PLAYING) {
                 return
             }
-            route.player.setRequest(route.config, speakText, route.speechRate)
+            val rate = if (BuiltInEdgeTts.matches(route.config)) configuredTtsSpeechRate() else route.speechRate
+            route.player.setRequest(route.config, speakText, rate)
         }.onSuccess {
             if (generation != requestGeneration.value || _state.value != ReadAloudState.PLAYING) {
                 return@onSuccess

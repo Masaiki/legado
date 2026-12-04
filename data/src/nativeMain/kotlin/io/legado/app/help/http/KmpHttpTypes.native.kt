@@ -637,6 +637,12 @@ actual class KmpResponseBuilder actual constructor() {
         return this
     }
 
+    actual fun header(name: String, value: String): KmpResponseBuilder {
+        removeHeader(name)
+        headersVal[name] = listOf(value)
+        return this
+    }
+
     actual fun removeHeader(name: String): KmpResponseBuilder {
         headersVal.keys.removeAll { it.equals(name, ignoreCase = true) }
         return this
@@ -1081,9 +1087,7 @@ actual fun <T : Any> KmpRequestBuilder.tagKmp(tagClass: KClass<T>, tag: T?): Kmp
 }
 
 actual fun Any?.asKmpResponseBody(contentType: KmpMediaType?, length: Long): KmpResponseBody {
-    // commonMain 中 DecompressInterceptor 用此扩展包装 BufferedSource 为 ResponseBody;
-    // nativeMain 端 DecompressPlatform.native.kt 是 stub (decompressBody 返回 null), 此函数实际不执行
-    // 兜底返回空 body (与 stub 行为对齐, 不抛异常避免 DecompressInterceptor 编译失败)
+    // Edge TTS 以合成好的字节构造响应体。Native 的解压拦截器不传 BufferedSource。
     val bytes = (this as? ByteArray) ?: ByteArray(0)
     return NativeKmpResponseBody(bytes, contentType?.toString())
 }

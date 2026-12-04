@@ -421,6 +421,14 @@ kotlin {
                 implementation(sharedLibs.findLibrary("runtime-jvm").get())
             }
         }
+        // Edge 的 WebSocket 客户端只在 Android、iOS 和 JVM 冒烟测试编译。
+        val edgeNetworkMain = create("edgeNetworkMain") {
+            dependsOn(commonMain.get())
+            dependencies {
+                implementation(libs.ktor.client.core)
+                implementation(libs.ktor.client.websockets)
+            }
+        }
         // jvm + native 共用的源集 (手工声明: 本仓 applyDefaultHierarchyTemplate=false)。
         // 承载只有 concurrent 级 (jvm/native 都有 actual, js/wasm 没有) 才可见的 API:
         // kotlinx-atomicfu 的 ParkingSupport/ParkingHandle 声明在 atomicfu 的 concurrentMain
@@ -439,8 +447,10 @@ kotlin {
             // 共享 JVM+Android 源码根 (与 :shared 同款模式)
             kotlin.srcDir("src/jvmAndAndroidMain/kotlin")
             dependsOn(concurrentMain)
+            dependsOn(edgeNetworkMain)
             dependencies {
                 sharedJvmAndroidDeps()
+                implementation(libs.ktor.client.okhttp)
                 implementation(libs.kotlinx.coroutines.android)
                 api(libs.androidx.documentfile)
                 implementation(libs.core.ktx)
@@ -451,8 +461,10 @@ kotlin {
         jvmMain {
             kotlin.srcDir("src/jvmAndAndroidMain/kotlin")
             dependsOn(concurrentMain)
+            dependsOn(edgeNetworkMain)
             dependencies {
                 sharedJvmAndroidDeps()
+                implementation(libs.ktor.client.okhttp)
                 implementation(libs.kxml2)
                 implementation(libs.androidx.sqlite.bundled)
                 // EpubFilePlatform.jvm 的 Skia 图片编码 (与 :desktop 同款 skiko-awt)
@@ -481,6 +493,7 @@ kotlin {
         if (enableIosTarget) {
             val iosMain = maybeCreate("iosMain").apply {
                 dependsOn(nativeMain!!)
+                dependsOn(edgeNetworkMain)
                 dependencies {
                     implementation(libs.androidx.sqlite.framework)
                     implementation(libs.ktor.client.darwin)
@@ -558,6 +571,9 @@ kotlin {
         }
         jvmTest {
             dependsOn(jvmAndAndroidTest)
+            dependencies {
+                implementation(libs.ktor.client.mock)
+            }
         }
         // 真机测试: 正则语义依赖 libcore (与 JDK 不同), jvmAndAndroidTest 在 JVM 上跑不到,
         // 故设备侧用例单独落 androidDeviceTest (withDeviceTest 已在 android {} 中启用)。

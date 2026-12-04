@@ -1,6 +1,7 @@
 package io.legado.app.help.tts
 
 import io.legado.app.data.entities.HttpTTS
+import io.legado.app.help.tts.edge.BuiltInEdgeTts
 
 /** 在线朗读通道: 源配置 + 已创建的平台播放器。 */
 class HttpTtsChannel(val config: HttpTTS, val player: HttpTtsPlayer)
@@ -18,6 +19,9 @@ suspend fun resolveHttpTtsChannel(
     httpTtsPlayerFactory: (HttpTTS) -> HttpTtsPlayer?,
 ): HttpTtsChannel? {
     val configStr = ttsEngineConfig?.takeIf { it.isNotBlank() } ?: return null
+    if (configStr == BuiltInEdgeTts.ID.toString() && BuiltInEdgeTts.available) {
+        return openHttpTtsChannel(BuiltInEdgeTts.source(), httpTtsPlayerFactory)
+    }
     if (configStr.any { !it.isDigit() }) return null
     val id = configStr.toLongOrNull() ?: return null
     val config = httpTtsConfigLoader(id) ?: return null

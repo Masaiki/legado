@@ -165,6 +165,7 @@ expect class KmpResponseBuilder() {
     fun message(message: String): KmpResponseBuilder
     fun protocol(protocol: KmpProtocol): KmpResponseBuilder
     fun request(request: KmpRequest): KmpResponseBuilder
+    fun header(name: String, value: String): KmpResponseBuilder
     fun removeHeader(name: String): KmpResponseBuilder
     fun body(body: KmpResponseBody): KmpResponseBuilder
     fun build(): KmpResponse

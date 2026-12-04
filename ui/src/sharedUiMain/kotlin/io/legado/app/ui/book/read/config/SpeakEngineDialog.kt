@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.legado.app.data.entities.HttpTTS
+import io.legado.app.help.tts.edge.BuiltInEdgeTts
 import io.legado.app.ui.compose.component.AppDialogScaffold
 import io.legado.app.ui.compose.component.AppDialogSizes
 import io.legado.app.ui.compose.component.AppRadioButton
@@ -38,6 +39,8 @@ import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.add
 import legado.ui.generated.resources.delete
 import legado.ui.generated.resources.edit
+import legado.ui.generated.resources.edge_tts
+import legado.ui.generated.resources.edge_tts_voice
 import legado.ui.generated.resources.export
 import legado.ui.generated.resources.ic_add
 import legado.ui.generated.resources.ic_clear_all
@@ -105,6 +108,7 @@ fun SpeakEngineDialog(
     onImportDefault: () -> Unit,
     onExport: () -> Unit,
     onDismiss: () -> Unit,
+    onEdgeVoice: (() -> Unit)? = null,
 ) {
     // 当前选中引擎 id 字符串 (本地状态, 用于即时更新 RadioButton 选中态)
     var selected by remember(selectedEngineUrl) { mutableStateOf(selectedEngineUrl) }
@@ -159,6 +163,22 @@ fun SpeakEngineDialog(
                     },
                 )
             }
+            if (onEdgeVoice != null) {
+                item(key = "builtInEdge") {
+                    val edgeId = BuiltInEdgeTts.ID.toString()
+                    EngineRow(
+                        name = stringResource(Res.string.edge_tts),
+                        checked = selected == edgeId,
+                        onEdit = onEdgeVoice,
+                        editDescription = stringResource(Res.string.edge_tts_voice),
+                        onTestSpeak = { onTestSpeak(BuiltInEdgeTts.source()) },
+                        onSelect = {
+                            selected = edgeId
+                            onSelectEngine(edgeId)
+                        },
+                    )
+                }
+            }
             // HTTP TTS 引擎列表 (与原版 items(items.size, key = { items[it].id }) 对齐)
             items(engines, key = { it.id }) { httpTTS ->
                 EngineRow(
@@ -195,6 +215,7 @@ private fun EngineRow(
     name: String,
     checked: Boolean,
     onEdit: (() -> Unit)? = null,
+    editDescription: String = stringResource(Res.string.edit),
     onDelete: (() -> Unit)? = null,
     onLogin: (() -> Unit)? = null,
     onTestSpeak: (() -> Unit)? = null,
@@ -220,7 +241,7 @@ private fun EngineRow(
             IconButton(onClick = onEdit, modifier = Modifier.size(40.dp)) {
                 Icon(
                     painter = painterResource(Res.drawable.ic_edit),
-                    contentDescription = stringResource(Res.string.edit),
+                    contentDescription = editDescription,
                     tint = colors.primaryText,
                     modifier = Modifier.size(24.dp),
                 )
