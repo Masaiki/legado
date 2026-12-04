@@ -19,6 +19,7 @@
         <img
           v-if="coverImageSrc"
           :src="coverImageSrc"
+          :key="coverImageSrc"
           class="audio-cover-img"
           alt="封面"
           @error="onCoverError"
@@ -107,6 +108,7 @@
 <script setup lang="ts">
 import API from '@api'
 import type { BookChapter } from '@/book'
+import { getBookCoverSrc, onBookCoverError } from '@/utils/cover'
 
 const props = defineProps<{
   chapterIndex: number
@@ -158,16 +160,14 @@ const reParseContent = () => {
 }
 
 
-// 封面图片解析与代理
+// 封面图片解析与代理/默认封面兜底
 const coverImageSrc = computed(() => {
-  if (!props.coverUrl) return ''
-  return API.getProxyCoverUrl(props.coverUrl)
+  if (!props.coverUrl?.trim()) return ''
+  return getBookCoverSrc({ coverUrl: props.coverUrl })
 })
 
 const onCoverError = (e: Event) => {
-  if ((e.target as HTMLImageElement).src !== props.coverUrl && props.coverUrl) {
-    (e.target as HTMLImageElement).src = props.coverUrl
-  }
+  onBookCoverError(e, { coverUrl: props.coverUrl })
 }
 
 // 清洗 URL 参数

@@ -72,6 +72,8 @@ import io.legado.app.utils.registerIosScreenInfoProvider
 import io.legado.app.utils.registerRuleRegexForJsonPath
 import platform.UIKit.UIDevice
 import platform.UIKit.UIScreen
+import kotlinx.coroutines.runBlocking
+import legado.ui.generated.resources.Res
 import kotlin.concurrent.Volatile
 
 @Volatile
@@ -334,7 +336,9 @@ fun registerIosProviders() {
     // 挂接的 ReadBookShared)。iOS 不提供 Web 服务 (无后台常驻能力, 详见 WebServerPlatform 注释),
     // 但 ReadBookStateProviders 还被 Book.delete 消费 (删除正在阅读的书时清理阅读状态),
     // 故本注册保留
-    registerNativeBookControllerProviders()
+    registerNativeBookControllerProviders {
+        runBlocking { Res.readBytes("drawable/image_cover_default.jpg") }
+    }
 
     // 缓存书籍后台续跑 (退后台收尾窗口 + BGProcessingTask 链式续约, 实现见 core iosMain
     // help/service/IosBackgroundTasks.kt)。BGTaskScheduler 的 registerForTaskWithIdentifier

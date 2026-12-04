@@ -119,8 +119,9 @@
             <div class="book-cover-wrap">
               <img
                 class="book-cover"
-                :src="getCover(book)"
-                @error.once="proxyImage"
+                :src="getBookCoverSrc(book)"
+                :key="getBookCoverSrc(book)"
+                @error="onBookCoverError($event, book)"
                 alt=""
                 loading="lazy"
               />
@@ -169,8 +170,9 @@
             <div class="book-cover-wrap">
               <img
                 class="book-cover"
-                :src="getCover(book)"
-                @error.once="proxyImage"
+                :src="getBookCoverSrc(book)"
+                :key="getBookCoverSrc(book)"
+                @error="onBookCoverError($event, book)"
                 alt=""
                 loading="lazy"
               />
@@ -280,7 +282,7 @@ import { useBookStore } from '@/store'
 import API from '@api'
 import type { SeachBook, BaseBook, Book } from '@/book'
 import type { WebBookSourcePart } from '@api'
-import { isLegadoUrl } from '@/utils/utils'
+import { getBookCoverSrc, onBookCoverError } from '@/utils/cover'
 import { toast } from '@/utils/toast'
 
 const router = useRouter()
@@ -612,16 +614,6 @@ const handleSearch = () => {
 const quickSearch = (word: string) => {
   assignKeywordForSearch(word)
   handleSearch()
-}
-
-const getCover = ({ bookUrl, coverUrl }: { bookUrl: string; coverUrl?: string }) => {
-  if (!coverUrl) return API.getProxyCoverUrl(bookUrl)
-  return isLegadoUrl(coverUrl) ? API.getProxyCoverUrl(coverUrl) : coverUrl
-}
-
-const proxyImage = (evt: Event) => {
-  const target = evt.target as HTMLImageElement
-  target.src = API.getProxyCoverUrl(target.src)
 }
 
 const toBookInfo = (book: SeachBook | Book) => {

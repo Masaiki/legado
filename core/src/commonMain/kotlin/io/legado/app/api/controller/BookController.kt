@@ -259,6 +259,7 @@ object BookController {
         val returnData = ReturnData()
         val coverPath = parameters["path"]?.firstOrNull()
         val bytes = ImageControllerProviders.get().getCover(coverPath)
+            ?.takeIf(::isValidCoverImageBytes)
         if (bytes != null) {
             returnData.setData(bytes)
         } else {
@@ -277,6 +278,40 @@ object BookController {
             }
         }
         return returnData
+    }
+
+    /**
+     * 校验封面字节流是否为浏览器可解码的图片格式（过滤 HTML 错误页/空包等非图片 HTTP 200 响应），
+     * 避免直接回传导致浏览器触发破图图标而不走默认封面兜底。
+     */
+    private fun isValidCoverImageBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        // JPEG: FF D8 FF
+        if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return true
+        // PNG: 89 50 4E 47
+        if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return true
+        // GIF: GIF8
+        if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return true
+        // BMP: BM
+        if (b0 == 0x42 && b1 == 0x4D) return true
+        // ICO: 00 00 01 00
+        if (b0 == 0x00 && b1 == 0x00 && b2 == 0x01 && b3 == 0x00) return true
+        // WebP: RIFF....WEBP
+        if (bytes.size >= 12 &&
+            b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        ) return true
+        // AVIF / HEIC / HEIF: ....ftyp
+        if (bytes.size >= 12 &&
+            bytes[4] == 'f'.code.toByte() && bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() && bytes[7] == 'p'.code.toByte()
+        ) return true
+        return false
     }
 
     /**

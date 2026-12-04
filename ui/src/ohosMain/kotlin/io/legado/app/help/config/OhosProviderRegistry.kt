@@ -73,6 +73,8 @@ import io.legado.app.ui.book.read.page.provider.registerSkiaTextMeasurer
 import io.legado.app.web.registerNativeWebServerPlatform
 import io.legado.app.web.utils.registerComposeWebAssetSource
 import io.legado.app.web.utils.registerNativeWebStrings
+import kotlinx.coroutines.runBlocking
+import legado.ui.generated.resources.Res
 import kotlin.concurrent.Volatile
 
 @Volatile
@@ -384,6 +386,8 @@ fun registerOhosProviders() {
     registerNativeWebStrings()
     // BookController 图片/阅读状态 provider (/cover /image 直出缓存字节, /deleteBook /saveBookProgress
     // 经 NativeReadBookStateProvider 桥接阅读页挂接的 ReadBookShared)
-    registerNativeBookControllerProviders()
+    registerNativeBookControllerProviders {
+        runBlocking { Res.readBytes("drawable/image_cover_default.jpg") }
+    }
     registerNativeWebServerPlatform()
 }

@@ -1,25 +1,23 @@
 package io.legado.app.api.controller
 
-import io.ktor.client.HttpClient
-import io.ktor.client.request.get
-import io.ktor.client.statement.bodyAsBytes
-import io.ktor.http.isSuccess
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.book.BookHelpProviders
 import io.legado.app.help.book.BookImageStorageProviders
+import io.legado.app.help.config.resolveImagePath
 import io.legado.app.model.ActiveReadBookStateProvider
+import io.legado.app.model.analyzeRule.AnalyzeUrlFactories
 import kotlinx.coroutines.runBlocking
 import io.legado.app.utils.File
-import io.legado.app.utils.canonicalizeUri
 
 /**
  * nativeMain: [ImageControllerProvider] 的 iOS/鸿蒙最小真实实现。
  *
- * 无平台位图缩放/默认封面绘制 (app 端走 Coil3+Bitmap), 直接返回本地缓存原始字节;
- * 任何失败返回 null → 调用方回 "getCover/getImg error", 不抛异常。
+ * 无平台位图缩放 (app 端走 Coil3+Bitmap), 直接返回本地缓存/下载原始字节,
+ * 兜底封面经宿主注入 [defaultCoverProvider] 取内置默认图;
+ * 任何失败返回 null → 调用方回落默认封面或 "getCover/getImg error", 不抛异常。
  */
 object NativeImageControllerProvider : ImageControllerProvider {
 
@@ -27,14 +25,23 @@ object NativeImageControllerProvider : ImageControllerProvider {
     private var book: Book? = null
     private var bookSource: BookSource? = null
     private var bookUrl: String = ""
+    internal var defaultCoverProvider: (() -> ByteArray?)? = null
 
     override fun getCover(coverPath: String?): ByteArray? = runCatching {
         if (coverPath.isNullOrBlank()) return@runCatching null
-        if (coverPath.startsWith("http://", true) || coverPath.startsWith("https://", true)) {
+        if (coverPath.startsWith("http://", true) ||
+            coverPath.startsWith("https://", true) ||
+            coverPath.startsWith("data:", true)
+        ) {
             return@runCatching runBlocking { downloadBytes(coverPath) }
         }
-        val file = File(coverPath.removePrefix("file://"))
+        val resolved = resolveImagePath(coverPath) ?: return@runCatching null
+        val file = File(resolved.removePrefix("file://"))
         if (file.exists()) file.readBytes() else null
+    }.getOrNull()
+
+    override fun defaultCoverBytes(): ByteArray? = runCatching {
+        defaultCoverProvider?.invoke()
     }.getOrNull()
 
     /**
@@ -64,15 +71,9 @@ object NativeImageControllerProvider : ImageControllerProvider {
         path?.let { File(it).takeIf(File::exists)?.readBytes() }
     }.getOrNull()
 
-    private suspend fun downloadBytes(url: String): ByteArray? {
-        val client = HttpClient()
-        return try {
-            val response = client.get(url.canonicalizeUri())
-            if (response.status.isSuccess()) response.bodyAsBytes() else null
-        } finally {
-            client.close()
-        }
-    }
+    private suspend fun downloadBytes(url: String): ByteArray? = runCatching {
+        AnalyzeUrlFactories.create(rawUrl = url, callTimeout = 5000L).getByteArrayAwait()
+    }.getOrNull()
 }
 
 /**
@@ -83,7 +84,8 @@ object NativeImageControllerProvider : ImageControllerProvider {
  * shared 阅读页全平台挂接); 替代原 NativeReadBookStateProvider —— 其 attach/detach 无任何
  * 调用点, 恒返回 null, Web 服务同步静默失效。
  */
-fun registerNativeBookControllerProviders() {
+fun registerNativeBookControllerProviders(defaultCoverProvider: (() -> ByteArray?)? = null) {
+    NativeImageControllerProvider.defaultCoverProvider = defaultCoverProvider
     ImageControllerProviders.register(NativeImageControllerProvider)
     ReadBookStateProviders.register(ActiveReadBookStateProvider)
 }
