@@ -345,6 +345,22 @@ class LineBreakerGoldenTest {
     }
 
     /**
+     * 孤字修正的预算看下移后前一行的实际留白：宽 95、汉字宽 10，切成 [甲…庚W][癸。]，
+     * 前一行本就余 5；下移 20 宽的 `W` 后留白 25 > 两字（20）→ 放弃修正保持原样。
+     * （只看下移量 20 ≤ 20 会放行，把前一行拉出 2.5 字的均排空白。）
+     */
+    @Test
+    fun `孤字修正不把前一行留白拉过两字`() {
+        val words = listOf("甲", "乙", "丙", "丁", "戊", "己", "庚", "W", "癸", "。")
+        val widths = listOf(10f, 10f, 10f, 10f, 10f, 10f, 10f, 20f, 10f, 10f)
+        val b = break0(words, widths, width = 95, cnCharWidth = 10f)
+
+        assertEquals(2, b.lineCount)
+        assertArrayEquals(intArrayOf(0, 8, 10), b.lineStartCluster.copyOf(b.lineCount + 1))
+        assertFullCoverage(words, b)
+    }
+
+    /**
      * 孤字修正不得把前一行掏到不达标：整段三字、宽 25 切成 [一二][三]，
      * 下移一字后前一行只剩一字 → 放弃修正保持原样。
      */
