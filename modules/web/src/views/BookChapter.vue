@@ -771,7 +771,7 @@ onMounted(async () => {
   const shelfBook = store.shelf.find(b => b.bookUrl === bookUrl)
 
   bookType.value = storedBookType || shelfBook?.type || 0
-  const cover = storedBookCover || shelfBook?.coverUrl || ''
+  const cover = storedBookCover || shelfBook?.customCoverUrl || shelfBook?.coverUrl || ''
 
   if (origin) {
     loadSourceJsLib(origin)

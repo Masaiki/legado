@@ -7,8 +7,8 @@ import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.file.desktopResolveStoredRef
-import io.legado.app.help.http.OkHttpClientProviders
 import io.legado.app.help.image.MangaImageBytesLoader
+import io.legado.app.model.analyzeRule.AnalyzeUrlFactories
 import io.legado.app.utils.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -29,7 +29,10 @@ class DesktopImageControllerProvider : ImageControllerProvider {
 
     override fun getCover(coverPath: String?): ByteArray? = runCatching {
         if (coverPath.isNullOrBlank()) return@runCatching null
-        if (coverPath.startsWith("http://", true) || coverPath.startsWith("https://", true)) {
+        if (coverPath.startsWith("http://", true) ||
+            coverPath.startsWith("https://", true) ||
+            coverPath.startsWith("data:", true)
+        ) {
             return@runCatching runBlocking { downloadBytes(coverPath) }
         }
         val file = desktopResolveStoredRef(coverPath)
@@ -59,17 +62,11 @@ class DesktopImageControllerProvider : ImageControllerProvider {
         return newCache
     }
 
-    private suspend fun downloadBytes(url: String): ByteArray? {
-        val client = OkHttpClientProviders.get().okHttpClient
-        return try {
-            val request = okhttp3.Request.Builder().url(url).build()
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) response.body.bytes() else null
-            }
-        } catch (e: Exception) {
-            null
+    private suspend fun downloadBytes(url: String): ByteArray? = runCatching {
+        withContext(Dispatchers.IO) {
+            AnalyzeUrlFactories.create(rawUrl = url, callTimeout = 5000L).getByteArrayAwait()
         }
-    }
+    }.getOrNull()
 
     private data class BookSourceCache(
         val bookUrl: String,

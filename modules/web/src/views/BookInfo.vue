@@ -41,7 +41,8 @@
           <img
             class="book-cover"
             :src="coverUrl"
-            @error.once="proxyImage"
+            :key="coverUrl"
+            @error="handleCoverError"
             alt=""
           />
         </div>
@@ -192,6 +193,11 @@ import { useBookStore } from '@/store'
 import API from '@api'
 import { toast } from '@/utils/toast'
 import { isLegadoUrl } from '@/utils/utils'
+import {
+  getBookCoverSrc,
+  getBookDisplayCover,
+  onBookCoverError,
+} from '@/utils/cover'
 import type { BaseBook, Book, BookChapter, SeachBook } from '@/book'
 import BookCatalogDialog from '@/components/BookCatalogDialog.vue'
 
@@ -235,17 +241,11 @@ const initBook = () => {
   }
 }
 
-// 封面取值与代理兜底
-const coverUrl = computed(() => {
-  if (!book.value) return ''
-  const c = book.value.coverUrl
-  if (!c) return API.getProxyCoverUrl(book.value.bookUrl)
-  return isLegadoUrl(c) ? API.getProxyCoverUrl(c) : c
-})
+// 封面取值与代理/默认封面兜底
+const coverUrl = computed(() => getBookCoverSrc(book.value))
 
-const proxyImage = (evt: Event) => {
-  const target = evt.target as HTMLImageElement
-  target.src = API.getProxyCoverUrl(target.src)
+const handleCoverError = (evt: Event) => {
+  onBookCoverError(evt, book.value)
 }
 
 // 来源文案
@@ -573,7 +573,7 @@ const startReading = async (targetIndex?: number) => {
 
   const origin = ('origin' in book.value ? book.value.origin : '') || ''
   const bookType = ('type' in book.value ? book.value.type : 0) || 0
-  const cover = book.value.coverUrl || ''
+  const cover = getBookDisplayCover(book.value)
 
   sessionStorage.setItem('bookUrl', book.value.bookUrl)
   sessionStorage.setItem('bookName', book.value.name)

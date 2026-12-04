@@ -10,9 +10,9 @@
         <div class="cover-img">
           <img
             class="cover"
-            :src="getCover(book)"
-            :key="book.coverUrl"
-            @error.once="proxyImage"
+            :src="getBookCoverSrc(book)"
+            :key="getBookCoverSrc(book)"
+            @error="onBookCoverError($event, book)"
             alt=""
             loading="lazy"
           />
@@ -54,8 +54,8 @@
 </template>
 <script setup lang="ts">
 import type { Book, SeachBook } from '@/book'
-import { dateFormat, isLegadoUrl } from '../utils/utils'
-import API from '@api'
+import { dateFormat } from '../utils/utils'
+import { getBookCoverSrc, onBookCoverError } from '@/utils/cover'
 const props = defineProps<{
   books: Array<Book | SeachBook>
   isSearch: boolean
@@ -63,14 +63,6 @@ const props = defineProps<{
 
 const emit = defineEmits(['bookClick'])
 const handleClick = (book: Book | SeachBook) => emit('bookClick', book)
-const getCover = ({ bookUrl, coverUrl }: Book | SeachBook) => {
-  if (coverUrl === undefined) return API.getProxyCoverUrl(bookUrl)
-  return isLegadoUrl(coverUrl) ? API.getProxyCoverUrl(coverUrl) : coverUrl
-}
-const proxyImage = (evt: Event) => {
-  const target = evt.target as HTMLImageElement
-  target.src = API.getProxyCoverUrl(target.src)
-}
 
 const subJustify = computed(() =>
   props.isSearch ? 'space-between' : 'flex-start',

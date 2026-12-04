@@ -15,6 +15,7 @@ import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.config.resolveImagePath
 import io.legado.app.model.BookCover
 import io.legado.app.model.ImageProvider
 import kotlinx.coroutines.runBlocking
@@ -77,10 +78,11 @@ object BookControllerImageProviderImpl : ImageControllerProvider {
 
     private suspend fun loadCoverForWeb(path: String?): Bitmap {
         val loader = coil3.SingletonImageLoader.get(App.instance)
-        val data: Any = if (AppConfig.useDefaultCover || path.isNullOrBlank()) {
+        val resolvedPath = resolveImagePath(path)
+        val data: Any = if (AppConfig.useDefaultCover || resolvedPath.isNullOrBlank()) {
             BookCover.newDefaultDrawable()
         } else {
-            path
+            resolvedPath
         }
         val request = ImageRequest.Builder(App.instance as PlatformContext)
             .data(data)
