@@ -16,6 +16,7 @@ import org.jetbrains.skia.FontMgr
 import org.jetbrains.skia.FontSlant
 import org.jetbrains.skia.FontStyle
 import org.jetbrains.skia.FontWidth
+import org.jetbrains.skia.TextLine
 import org.jetbrains.skia.Typeface
 
 /**
@@ -66,6 +67,17 @@ class SkiaTextMeasurer(
         BreakIterator.makeLineInstance(null)
     }
 
+    /**
+     * ICU 字素簇迭代器 (`ubrk_open(UBRK_CHARACTER)`, UAX#29 扩展字素簇)。与 [lineBreaker]
+     * 同样一 worker 一实例复用。[collapseGraphemeClusters] 用它把多码位簇并成一列。
+     */
+    private val graphemeIterator: BreakIterator by lazy(LazyThreadSafetyMode.NONE) {
+        BreakIterator.makeCharacterInstance(null)
+    }
+
+    /** 多码位字素簇 → 成形后整簇宽度 (不含字距)。键是簇原文, 字号与字体由实例固定。 */
+    private val shapedClusterWidths = HashMap<String, Float>()
+
     override val descent: Float get() = font.metrics.descent
 
     override val ascent: Float get() = font.metrics.ascent
@@ -74,6 +86,7 @@ class SkiaTextMeasurer(
 
     override fun measureGlyphWidths(text: String, widths: FloatArray) {
         forEachGlyphWidth(text) { index, width -> if (index < widths.size) widths[index] = width }
+        collapseGraphemeClusters(text, widths)
     }
 
     override fun measureWidth(text: String): Float {
@@ -95,6 +108,60 @@ class SkiaTextMeasurer(
             p = bi.next()
         }
         return if (n == out.size) out else out.copyOf(n)
+    }
+
+    /**
+     * 把多码位字素簇并成一列: 整簇成形宽度写回首位, 其余位置写 0。
+     *
+     * [forEachGlyphWidth] 逐**码位**取 advance, 不做成形, 于是 emoji 序列里每个码位各占一格:
+     * 肤色修饰符 / 区域指示符 / VS16 / 键帽 U+20E3 的 advance 都是正数, 按
+     * [measureTextSplit] 的「0 宽并入前簇」约定就各自成列、各自绘制 (家庭 emoji 被拆成四个人,
+     * 肤色修饰符单独画成一块色板)。安卓 `getTextWidthsCompat` 走 Minikin 成形, 整簇宽记在首位、
+     * 其余补 0, 这里对齐同一口径。零宽的组合记号本来就按 0 宽并簇, 不受影响。
+     *
+     * 跳过条件: 串内没有码位 >= U+0300 时不可能出现多码位簇 (Grapheme_Extend / SpacingMark /
+     * Prepend / ZWJ / 区域指示符的最小码位都在 U+0300 之上), 纯 ASCII 文本不进 ICU。
+     */
+    private fun collapseGraphemeClusters(text: String, widths: FloatArray) {
+        if (text.length < 2 || widths.size < text.length) return
+        var mayCluster = false
+        for (c in text) {
+            if (c.code >= 0x0300) {
+                mayCluster = true
+                break
+            }
+        }
+        if (!mayCluster) return
+        val bi = graphemeIterator
+        bi.setText(text)
+        var start = bi.first()
+        var end = bi.next()
+        while (end != BreakIterator.DONE) {
+            if (end - start > 1 && codePointCount(text, start, end) > 1) {
+                val shaped = shapedClusterWidth(text.substring(start, end))
+                // 取不到成形宽 (shaper 失败 / 整簇不可见) 就保留逐码位结果, 不做并簇
+                if (shaped > 0f) {
+                    widths[start] = shaped + letterSpacingPx
+                    for (i in start + 1 until end) widths[i] = 0f
+                }
+            }
+            start = end
+            end = bi.next()
+        }
+    }
+
+    /** 整簇成形宽度 (skia shaper, 自带字体回退), 按簇原文缓存 —— 同一串 emoji 往往反复出现。 */
+    private fun shapedClusterWidth(cluster: String): Float = synchronized(fallbackLock) {
+        shapedClusterWidths.getOrPut(cluster) {
+            runCatching {
+                val line = TextLine.make(cluster, font)
+                try {
+                    line.width
+                } finally {
+                    line.close()
+                }
+            }.getOrDefault(0f)
+        }
     }
 
     /** 按 UTF-16 code unit 回调每位宽度 (代理对低位回调 0), 保证两个 measure 同源同口径。 */
@@ -156,6 +223,17 @@ class SkiaTextMeasurer(
     }
 
     companion object {
+
+        /** `[start, end)` 内的码位数 (无 String.codePointCount, 手工数代理对)。 */
+        private fun codePointCount(text: String, start: Int, end: Int): Int {
+            var n = 0
+            var i = start
+            while (i < end) {
+                i += if (text[i].isHighSurrogate() && i + 1 < end && text[i + 1].isLowSurrogate()) 2 else 1
+                n++
+            }
+            return n
+        }
 
         /** 码点 → String (无 StringBuilder.appendCodePoint, 手工 UTF-16 编码)。 */
         private fun codePointToString(codePoint: Int): String = when {
