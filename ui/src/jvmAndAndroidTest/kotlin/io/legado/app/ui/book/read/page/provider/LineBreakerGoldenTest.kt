@@ -253,6 +253,45 @@ class LineBreakerGoldenTest {
         assertFullCoverage(words, b)
     }
 
+    /**
+     * LB19a：旧版 ICU（skiko 内置）把「口，“不」粘成一块（断点只有 胸|口，“不|要）。
+     * 开引号两侧都是东亚宽字符 → 补回「“」之前的断点：[胸口，][“不要]，而不是 [胸][口，“不要]。
+     */
+    @Test
+    fun `东亚字符间的开引号之前可断行`() {
+        val words = listOf("胸", "口", "，", "“", "不", "要")
+        val widths = List(words.size) { 10f }
+        val b = break0(words, widths, width = 35, opportunities = intArrayOf(0, 1, 5, 6))
+
+        assertEquals(2, b.lineCount)
+        assertArrayEquals(intArrayOf(0, 3, 6), b.lineStartCluster.copyOf(b.lineCount + 1))
+        assertFullCoverage(words, b)
+    }
+
+    /** LB19a：旧版 ICU 断点 你|了。”宋|亚 → 补回「”」之后的断点：[你了。”][宋亚]。 */
+    @Test
+    fun `东亚字符间的闭引号之后可断行`() {
+        val words = listOf("你", "了", "。", "”", "宋", "亚")
+        val widths = List(words.size) { 10f }
+        val b = break0(words, widths, width = 45, opportunities = intArrayOf(0, 1, 5, 6))
+
+        assertEquals(2, b.lineCount)
+        assertArrayEquals(intArrayOf(0, 4, 6), b.lineStartCluster.copyOf(b.lineCount + 1))
+        assertFullCoverage(words, b)
+    }
+
+    /** LB19a 只在两侧都是东亚字符时生效：「a“」之间不补断点，回退到 ICU 的「我|a」：[我][a“不]。 */
+    @Test
+    fun `西文旁的开引号不补断点`() {
+        val words = listOf("我", "a", "“", "不")
+        val widths = List(words.size) { 10f }
+        val b = break0(words, widths, width = 35, opportunities = intArrayOf(0, 1, 4))
+
+        assertEquals(2, b.lineCount)
+        assertArrayEquals(intArrayOf(0, 1, 4), b.lineStartCluster.copyOf(b.lineCount + 1))
+        assertFullCoverage(words, b)
+    }
+
     /** 空段落：lineCount = 0，不产出任何行。 */
     @Test
     fun `空段落产出零行`() {
