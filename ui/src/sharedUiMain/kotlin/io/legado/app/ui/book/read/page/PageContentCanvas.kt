@@ -239,8 +239,6 @@ internal class TextLayoutCache(
     private val textMeasurer: TextMeasurer,
     private val style: ReaderDrawStyle,
     private val density: Density,
-    private val contentBaseline: Float,
-    private val titleBaseline: Float,
     private val contentSpacingHalf: Float,
     private val titleSpacingHalf: Float,
 ) : TextLayoutCacheHandle {
@@ -280,9 +278,13 @@ internal class TextLayoutCache(
             charData,
             if (isTitle) style.titleStyle else style.contentStyle,
         )
+        // baseline 折算: drawText 的 topLeft 是文本框左上角, 行基线 lineBase 需减去本列首行
+        // baseline 偏移得到框顶 y (与 app 端 drawText(x, lineBase) 不同)。必须取本列自己的值:
+        // 拉丁字母与汉字落在不同字体 (如 iOS 的 SF / PingFang), 首行 baseline 不同, 统一取汉字的
+        // 值会把拉丁列整体抬高。
         val columnLayout = ColumnLayout(
             layout = layout,
-            baselineOffset = if (isTitle) titleBaseline else contentBaseline,
+            baselineOffset = layout.getLineBaseline(0),
             letterSpacingHalf = if (isTitle) titleSpacingHalf else contentSpacingHalf,
         )
         if (isTitle) {
@@ -321,23 +323,16 @@ internal class TextLayoutCache(
         /** 增量预热每批实际 measure 的字符数（批间 yield 让出主线程） */
         private const val COLUMN_BATCH = 64
 
-        /** 构建期预测量: baseline 折算 + letterSpacing 像素补偿（每套样式各测一次） */
-        private class BaselineValues(
-            val contentBaseline: Float,
-            val titleBaseline: Float,
+        /** 构建期预测量: letterSpacing 像素补偿（每套样式各算一次） */
+        private class SpacingValues(
             val contentSpacingHalf: Float,
             val titleSpacingHalf: Float,
         ) {
             companion object {
                 fun measure(
-                    textMeasurer: TextMeasurer,
                     style: ReaderDrawStyle,
                     density: Density,
-                ): BaselineValues {
-                    // baseline 折算（每套样式各测一次）: drawText 的 topLeft 是文本框左上角,
-                    // 行基线 lineBase 需减去首行 baseline 偏移得到框顶 y (与 app 端 drawText(x, lineBase) 不同)
-                    val contentBaseline = textMeasurer.measure("水", style.contentStyle).getLineBaseline(0)
-                    val titleBaseline = textMeasurer.measure("水", style.titleStyle).getLineBaseline(0)
+                ): SpacingValues {
                     // letterSpacing 是 em（字号倍数），折算像素补偿量：fontSizePx * em * 0.5
                     // （组合阶段无 DrawScope.toPx, 用传入密度换算）
                     val contentSpacingHalf = with(density) {
@@ -346,7 +341,7 @@ internal class TextLayoutCache(
                     val titleSpacingHalf = with(density) {
                         style.titleStyle.fontSize.toPx() * style.letterSpacingEm * 0.5f
                     }
-                    return BaselineValues(contentBaseline, titleBaseline, contentSpacingHalf, titleSpacingHalf)
+                    return SpacingValues(contentSpacingHalf, titleSpacingHalf)
                 }
             }
         }
@@ -357,7 +352,7 @@ internal class TextLayoutCache(
             style: ReaderDrawStyle,
             density: Density,
         ): TextLayoutCache {
-            val values = BaselineValues.measure(textMeasurer, style, density)
+            val values = SpacingValues.measure(style, density)
             val cache = TextLayoutCache(
                 contentCharLayouts = HashMap(),
                 titleCharLayouts = HashMap(),
@@ -365,8 +360,6 @@ internal class TextLayoutCache(
                 textMeasurer = textMeasurer,
                 style = style,
                 density = density,
-                contentBaseline = values.contentBaseline,
-                titleBaseline = values.titleBaseline,
                 contentSpacingHalf = values.contentSpacingHalf,
                 titleSpacingHalf = values.titleSpacingHalf,
             )
@@ -385,7 +378,7 @@ internal class TextLayoutCache(
             style: ReaderDrawStyle,
             density: Density,
         ): TextLayoutCache {
-            val values = BaselineValues.measure(textMeasurer, style, density)
+            val values = SpacingValues.measure(style, density)
             val cache = TextLayoutCache(
                 contentCharLayouts = HashMap(),
                 titleCharLayouts = HashMap(),
@@ -393,8 +386,6 @@ internal class TextLayoutCache(
                 textMeasurer = textMeasurer,
                 style = style,
                 density = density,
-                contentBaseline = values.contentBaseline,
-                titleBaseline = values.titleBaseline,
                 contentSpacingHalf = values.contentSpacingHalf,
                 titleSpacingHalf = values.titleSpacingHalf,
             )
