@@ -4,12 +4,14 @@ package io.legado.app.help.tts
 
 import io.legado.app.constant.AppLog
 import io.legado.app.data.entities.HttpTTS
+import io.legado.app.help.copyToFileAtomically
 import io.legado.app.help.file.AppFilesDirs
-import io.legado.app.help.http.header
+import io.legado.app.help.tts.edge.BuiltInEdgeTts
 import io.legado.app.help.media.AvPlayerItemStatusObserver
 import io.legado.app.utils.File
 import io.legado.app.utils.canonicalizeUri
 import io.legado.app.utils.ensureParentDirectory
+import io.legado.app.utils.systemCurrentTimeMillis
 import kotlin.concurrent.Volatile
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
@@ -26,8 +28,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.cinterop.ExperimentalForeignApi
 import okio.FileSystem
 import okio.Path.Companion.toPath
-import okio.buffer
-import okio.use
 import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
@@ -187,37 +187,39 @@ class IosHttpTtsPlayer : HttpTtsPlayer {
         statusObserver = null
         val generation = ++requestGeneration
         downloadJob = scope.launch {
-            val file = File(AppFilesDirs.get().cacheDir, "httpTTS/ios-${Random.nextLong()}.mp3")
+            val cacheDir = AppFilesDirs.get().cacheDir
+            val useCache = BuiltInEdgeTts.matches(request.config)
+            val file = if (useCache) {
+                val key = HttpTtsRequest.speakFileName(null, request.config.url, request.speechRate, request.text)
+                File(cacheDir, "httpTTS/edge/$key.mp3")
+            } else {
+                File(cacheDir, "httpTTS/ios-${Random.nextLong()}.mp3")
+            }
             var adopted = false
             try {
                 withContext(Dispatchers.IO) {
-                    val response = HttpTtsRequest.audioResponse(
-                        request.config, request.text, request.speechRate, currentCoroutineContext(),
-                    )
-                    try {
-                        check(file.ensureParentDirectory()) { "无法创建 TTS 缓存目录" }
-                        val input = response.body.byteStream()
+                    if (!useCache || file.length() == 0L) {
+                        val response = HttpTtsRequest.audioResponse(
+                            request.config, request.text, request.speechRate, currentCoroutineContext(),
+                        )
                         try {
-                            FileSystem.SYSTEM.sink(file.path.toPath()).buffer().use { output ->
-                                val buffer = ByteArray(64 * 1024)
-                                while (true) {
-                                    currentCoroutineContext().ensureActive()
-                                    val count = input.read(buffer)
-                                    if (count < 0) break
-                                    if (count > 0) output.write(buffer, 0, count)
-                                }
+                            check(file.ensureParentDirectory()) { "无法创建 TTS 缓存目录" }
+                            val input = response.body.byteStream()
+                            try {
+                                copyToFileAtomically(file.path, input, currentCoroutineContext()[Job])
+                            } finally {
+                                input.close()
                             }
                         } finally {
-                            input.close()
+                            response.close()
                         }
                         check(file.length() > 0) { "TTS 服务返回空音频" }
-                    } finally {
-                        response.close()
+                        if (useCache) runCatching { trimEdgeCache(file) }
                     }
                 }
                 ensureActive()
                 if (generation != requestGeneration) return@launch
-                audioFile = file
+                if (!useCache) audioFile = file
                 adopted = true
                 loadUrl(NSURL.fileURLWithPath(file.path).absoluteString!!, emptyMap())
                 prepareItem()
@@ -230,9 +232,23 @@ class IosHttpTtsPlayer : HttpTtsPlayer {
                     listener?.onError(message)
                 }
             } finally {
-                if (!adopted) file.delete()
+                if (!useCache && !adopted) file.delete()
             }
         }
+    }
+
+    private fun trimEdgeCache(file: File) {
+        val path = file.path.toPath()
+        val fs = FileSystem.SYSTEM
+        val now = systemCurrentTimeMillis()
+        // Keep recent files available for other players preparing the same segment.
+        fs.listOrNull(checkNotNull(path.parent)).orEmpty()
+            .filter { it != path }
+            .mapNotNull { entry -> fs.metadataOrNull(entry)?.lastModifiedAtMillis?.let { entry to it } }
+            .sortedByDescending { (_, modified) -> modified }
+            .drop(EDGE_CACHE_SEGMENTS - 1)
+            .filter { (_, modified) -> now - modified > 60_000 }
+            .forEach { (entry, _) -> fs.delete(entry) }
     }
 
     private fun prepareItem() {
@@ -380,5 +396,6 @@ class IosHttpTtsPlayer : HttpTtsPlayer {
     }
 }
 
+private const val EDGE_CACHE_SEGMENTS = 256
 private const val PREPARE_TIMEOUT_MS = 15_000
 private const val PREPARE_CHECK_INTERVAL_MS = 100

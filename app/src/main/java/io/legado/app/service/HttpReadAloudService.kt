@@ -184,7 +184,7 @@ class HttpReadAloudService : BaseReadAloudService(),
                     nowSpeak = 0,
                     paragraphStartPos = 0,
                     chapterTitle = textChapter?.title,
-                    ttsUrl = ReadAloud.httpTTS?.url,
+                    ttsUrl = httpTts.url,
                     callback = downloadCallback(currentPlaybackToken),
                     coroutineContext = currentCoroutineContext(),
                     preDownloadContents = preDownloadContents,
@@ -216,7 +216,7 @@ class HttpReadAloudService : BaseReadAloudService(),
                         AppLog.put("阅读段落内容为空，使用无声音频代替。\n朗读文本：$text")
                     }
                     val fileName = downloadScheduler.md5SpeakFileName(
-                        text, textChapter?.title, ReadAloud.httpTTS?.url
+                        text, textChapter?.title, httpTts.url
                     )
                     val dataSourceFactory = createDataSourceFactory(httpTts, speakText)
                     val mediaSource =
@@ -247,7 +247,7 @@ class HttpReadAloudService : BaseReadAloudService(),
         contentList.forEach { content ->
             currentCoroutineContext().ensureActive()
             val fileName = downloadScheduler.md5SpeakFileName(
-                content, this.textChapter?.title, ReadAloud.httpTTS?.url
+                content, this.textChapter?.title, httpTts.url
             )
             val speakText = content.replace(AppPattern.notReadAloudRegex, "")
             val dataSourceFactory = createDataSourceFactory(httpTts, speakText)

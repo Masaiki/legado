@@ -4,8 +4,15 @@ import io.legado.app.constant.AppConst
 import io.legado.app.data.entities.HttpTTS
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.exception.RegexTimeoutException
+import io.legado.app.help.http.KmpProtocol
+import io.legado.app.help.http.KmpRequestBuilder
 import io.legado.app.help.http.KmpResponse
+import io.legado.app.help.http.KmpResponseBuilder
+import io.legado.app.help.http.asKmpResponseBody
 import io.legado.app.help.http.header
+import io.legado.app.help.http.toKmpMediaType
+import io.legado.app.help.tts.edge.BuiltInEdgeTts
+import io.legado.app.help.tts.edge.EdgeProtocol
 import io.legado.app.model.analyzeRule.AnalyzeUrlFactories
 import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.RuleRegexes
@@ -45,6 +52,20 @@ object HttpTtsRequest {
             )
         },
     ): KmpResponse {
+        if (BuiltInEdgeTts.matches(config)) {
+            context.ensureActive()
+            val bytes = BuiltInEdgeTts.synthesize(config, text, ttsSpeechRateScale(speechRate))
+            context.ensureActive()
+            val mediaType = "audio/mpeg"
+            return KmpResponseBuilder()
+                .code(200)
+                .message("OK")
+                .protocol(KmpProtocol.HTTP_1_1)
+                .request(KmpRequestBuilder().url(EdgeProtocol.DEFAULT_BASE_HTTP_URL).build())
+                .header("Content-Type", mediaType)
+                .body(bytes.asKmpResponseBody(mediaType.toKmpMediaType(), bytes.size.toLong()))
+                .build()
+        }
         val request = factory.create(
             config.url, config, READ_TIMEOUT_MS, context, speakVariables(text, speechRate),
         )

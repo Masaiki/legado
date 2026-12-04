@@ -18,6 +18,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.asResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.BufferedSource
 import kotlin.reflect.KClass
 
@@ -149,10 +150,9 @@ actual fun <T : Any> KmpRequestBuilder.tagKmp(tagClass: KClass<T>, tag: T?): Kmp
     // 与本 expect fun 签名一致, 直接调用。
     this.tag(tagClass, tag)
 
-actual fun Any?.asKmpResponseBody(contentType: KmpMediaType?, length: Long): KmpResponseBody {
-    // actual 端 this 是 okio.BufferedSource (DecompressInterceptor 中 decompressBody 返回),
-    // 委托 okhttp3.ResponseBody.Companion.asResponseBody 扩展。
-    val source = this as BufferedSource
-    return source.asResponseBody(contentType, length)
-}
+actual fun Any?.asKmpResponseBody(contentType: KmpMediaType?, length: Long): KmpResponseBody =
+    when (this) {
+        is ByteArray -> toResponseBody(contentType)
+        else -> (this as BufferedSource).asResponseBody(contentType, length)
+    }
 // endregion
