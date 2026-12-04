@@ -356,6 +356,8 @@
     <string name="predictive_back_summary">Effective on Android 14 and later.</string>
     <string name="user_agent">User agent</string>
     <string name="threads_num_title">Number of concurrent tasks</string>
+    <string name="default_concurrent_rate">Default concurrency rate</string>
+    <string name="default_concurrent_rate_s">Concurrency rate used when a book source has none</string>
     <string name="clear_cache">Clear cache</string>
     <string name="clear_cache_summary">Clear the cache of the downloaded books and fonts</string>
     <string name="clear_webview_data">Clear WebView Data</string>
@@ -364,8 +366,8 @@
     <string name="shrink_database_summary">Reduce the size of the database file</string>
     <string name="auto_check_update">Auto check for updates</string>
     <string name="check_update">Check for Updates</string>
-    <string name="update_to_variant_title">Check update for variant versions</string>
-    <string name="update_to_variant_summary">Check for other signature versions when updating</string>
+    <string name="update_to_variant_title">Update channel</string>
+    <string name="update_to_variant_summary">Look for official or beta releases when checking updates</string>
     <string name="pref_cronet_summary">use Cronet access network</string>
     <string name="server_config">Server Configuration</string>
     <string name="create">Create</string>
@@ -756,6 +758,9 @@
     <string name="bookmark_content">Content</string>
     <string name="bookmark_note">Note</string>
     <string name="search_scope">Search scope</string>
+    <string name="search_tags">Tags</string>
+    <string name="search_tags_rule">Search tags (searchTags)</string>
+    <string name="delete_tag">Delete tag %1$s</string>
     <string name="source_variable_tab">Source variable</string>
     <string name="book_variable_tab">Book variable</string>
     <string name="variable_key">Variable name</string>
@@ -1266,7 +1271,7 @@
     <string name="toc_updateing">Updating Chapters</string>
     <string name="webdav_application_authorization_error">Fail to authorize WebDav application</string>
     <string name="replace_rule_invalid">Pattern rule is empty or does not conform the regex specification.</string>
-    <string name="thread_count">Thread count</string>
+    <string name="thread_count">Threads and concurrency rate</string>
     <string name="delete_book_file">Delete source file</string>
     <string name="cloud_progress_exceeds_current">The cloud progress exceeds the current progress. Do you want to synchronize?</string>
     <string name="reply_review_to">Reply: %1$s</string>
@@ -1390,16 +1395,12 @@
         <item>my</item>
     </string-array>
     <string-array name="default_app_variant">
-        <item>Current</item>
         <item>Official</item>
         <item>Beta</item>
-        <item>Coexist</item>
     </string-array>
     <string-array name="default_app_variant_value">
-        <item>default_version</item>
         <item>official_version</item>
         <item>beta_release_version</item>
-        <item>beta_releaseA_version</item>
     </string-array>
     <string-array name="screen_direction_title">
         <item>Follow system</item>
@@ -1665,7 +1666,6 @@
     <string name="default_version">Current</string>
     <string name="official_version">Official</string>
     <string name="beta_release_version">Beta</string>
-    <string name="beta_releaseA_version">Coexist</string>
     <string name="read_aloud_read_phone_state_permission_rationale">Legado needs phone state permission to pause speech during calls</string>
     <string name="sys_image_picker">System image picker</string>
     <string name="source_filter_rule_filtered_count">Filtered %1$d books</string>
