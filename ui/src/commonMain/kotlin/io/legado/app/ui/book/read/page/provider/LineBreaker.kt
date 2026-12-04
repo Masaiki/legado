@@ -257,7 +257,7 @@ class LineBreaker(
      *
      * 前一行让出的空白由两端对齐均排吃掉，与 clreq 给的「比照避头点处理，前一行采用均排」一致。
      * 三种情况放弃修正、保持原样（宁可留一个孤字，也不制造更坏的观感）：
-     * - 下移量超出 [ORPHAN_BUDGET_CHARS] 字宽预算 → 前一行会被拉得过松（clreq 6.1.1 注的救济措施）
+     * - 下移后前一行留白超出 [ORPHAN_BUDGET_CHARS] 字宽预算 → 前一行会被拉得过松（clreq 6.1.1 注的救济措施）
      * - 下移后末行超宽 → 等于制造一条溢出行
      * - 前一行被掏到不足 [MIN_SUBSTANTIVE] → 把孤字问题搬到了前一行
      */
@@ -278,12 +278,13 @@ class LineBreaker(
         // 宽度不可判时（单测直接构造）按簇数兜底，口径同为「至多两字」
         val widthBudget = if (cnCharWidth > 0f) ORPHAN_BUDGET_CHARS * cnCharWidth else Float.MAX_VALUE
         val countBudget = if (cnCharWidth > 0f) Int.MAX_VALUE else ORPHAN_BUDGET_CHARS
-        var moved = 0f
         var start = oldStart
         while (start > floor) {
             start--
-            moved += widths[start]
-            if (moved > widthBudget || oldStart - start > countBudget) return
+            if (oldStart - start > countBudget) return
+            // 预算看下移后前一行的实际留白（含它原有的余量：行末裁半、窄字形等），
+            // 只算下移量会把已有余量叠上去，拉出两字以上的均排空白
+            if (widthLimit - lineWidthFrom(prevStart, start, cnCharWidth) > widthBudget) return
             if (!breakBefore[start]) continue
             if (lineWidthFrom(start, total, cnCharWidth) > widthLimit) return
             if (substantiveCount(start, total) >= MIN_SUBSTANTIVE &&
