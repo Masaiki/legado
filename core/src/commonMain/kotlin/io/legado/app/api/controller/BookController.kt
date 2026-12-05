@@ -283,6 +283,9 @@ object BookController {
     /**
      * 校验封面字节流是否为浏览器可解码的图片格式（过滤 HTML 错误页/空包等非图片 HTTP 200 响应），
      * 避免直接回传导致浏览器触发破图图标而不走默认封面兜底。
+     *
+     * SVG 有意不放行: 字节响应一律按 `image/png` 发出, 浏览器不会把它当 SVG 渲染; 而改成原样按
+     * `image/svg+xml` 回传的话, 书源给的 SVG 在用户直接打开 `/cover` 地址时可在 Web 服务同源下执行脚本。
      */
     private fun isValidCoverImageBytes(bytes: ByteArray): Boolean {
         if (bytes.size < 4) return false

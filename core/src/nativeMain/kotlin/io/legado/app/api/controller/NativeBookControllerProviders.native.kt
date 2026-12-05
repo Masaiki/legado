@@ -27,6 +27,11 @@ object NativeImageControllerProvider : ImageControllerProvider {
     private var bookUrl: String = ""
     internal var defaultCoverProvider: (() -> ByteArray?)? = null
 
+    /** 内置默认封面字节: 首次需要时读一次资源后复用 (宿主在启动注册时注入读取方式)。 */
+    private val defaultCover: ByteArray? by lazy {
+        runCatching { defaultCoverProvider?.invoke() }.getOrNull()
+    }
+
     override fun getCover(coverPath: String?): ByteArray? = runCatching {
         if (coverPath.isNullOrBlank()) return@runCatching null
         if (coverPath.startsWith("http://", true) ||
@@ -40,9 +45,7 @@ object NativeImageControllerProvider : ImageControllerProvider {
         if (file.exists()) file.readBytes() else null
     }.getOrNull()
 
-    override fun defaultCoverBytes(): ByteArray? = runCatching {
-        defaultCoverProvider?.invoke()
-    }.getOrNull()
+    override fun defaultCoverBytes(): ByteArray? = defaultCover
 
     /**
      * width 参数忽略 (native 端无位图缩放); 缓存未命中时经 [BookHelpProviders] 的图片下载编排
