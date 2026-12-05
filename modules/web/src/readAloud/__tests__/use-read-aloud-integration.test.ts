@@ -211,9 +211,11 @@ describe('useReadAloud + bookStore progress ownership integration', () => {
     expect(scrollSpy).toHaveBeenLastCalledWith(0, 1)
 
     // Stop records real cursor, flushes saveBookProgress, and restores scroll ownership
-    await ra.stop(true)
-    expect(saveSpy).toHaveBeenCalled()
+    // before the save round-trip completes (otherwise chapter navigation is ignored meanwhile)
+    const stopping = ra.stop(true)
     expect(store.progressOwner).toBe('scroll')
+    await stopping
+    expect(saveSpy).toHaveBeenCalled()
     expect(store.readingBook.chapterPos).toBe(12)
 
     scope.stop()

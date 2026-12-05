@@ -517,8 +517,10 @@ export function useReadAloud(options: UseReadAloudOptions) {
     followPausedByScroll.value = false
     if (isActive.value || store.progressOwner === 'readAloud') {
       controller.stop()
-      await flushCurrentProgressBeaconOrFetch(flush)
+      // 保存在发起时已同步取走朗读的最终进度快照；先归还写入权，否则网络往返期间的目录跳转会被忽略
+      const saved = flushCurrentProgressBeaconOrFetch(flush)
       store.setProgressOwner('scroll')
+      await saved
     }
   }
 

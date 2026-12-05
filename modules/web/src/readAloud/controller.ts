@@ -87,14 +87,16 @@ function isSynthesisSettingChange(
   prev: ReadAloudSettings,
   next: ReadAloudSettings,
 ): boolean {
-  return (
-    prev.engine !== next.engine ||
-    prev.edgeVoiceId !== next.edgeVoiceId ||
-    prev.systemVoiceURI !== next.systemVoiceURI ||
-    prev.systemLang !== next.systemLang ||
-    prev.httpSourceId !== next.httpSourceId ||
-    prev.rate !== next.rate
-  )
+  // 只比较当前引擎实际使用的字段：例如 Edge 播放中后台补全默认 HTTP 源不应中断 Edge 会话
+  if (prev.engine !== next.engine || prev.rate !== next.rate) return true
+  switch (next.engine) {
+    case 'edge':
+      return prev.edgeVoiceId !== next.edgeVoiceId
+    case 'http':
+      return prev.httpSourceId !== next.httpSourceId
+    case 'system':
+      return prev.systemVoiceURI !== next.systemVoiceURI || prev.systemLang !== next.systemLang
+  }
 }
 
 function toSpeakOptions(settings: ReadAloudSettings, clientId: string): EngineSpeakOptions {

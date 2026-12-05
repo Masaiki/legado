@@ -129,6 +129,38 @@ describe('AudioPrefetchQueue', () => {
     expect(urls.live.size).toBe(0)
   })
 
+  it('keeps one slot for the playing segment when prefetch is scheduled first (cold start)', async () => {
+    const started: string[] = []
+    const resolvers = new Map<string, (r: SynthesizeTtsResult) => void>()
+    const synthesizer = vi.fn(
+      (req: SynthesizeTtsRequest) =>
+        new Promise<SynthesizeTtsResult>((resolve) => {
+          started.push(req.text)
+          resolvers.set(req.text, resolve)
+        }),
+    )
+    const urls = createFakeUrlFactory()
+    const queue = new AudioPrefetchQueue({ prefetchCount: 3, maxConcurrency: 2, synthesizer, urlFactory: urls.factory })
+    const target = { engine: 'edge' as const, voiceId: 'v1', rate: 1.0 }
+    const [s0, s1, s2, s3] = [0, 1, 2, 3].map((i) => makeSegment(i))
+
+    // 控制器先排预取再播放当前段：预取只能占一个槽位
+    queue.prefetch([s1, s2, s3], target, 1)
+    expect(started).toEqual([s1.spokenText])
+    const p0 = queue.acquire(s0, target, 1)
+    expect(started).toEqual([s1.spokenText, s0.spokenText])
+
+    resolvers.get(s0.spokenText)!({ data: new ArrayBuffer(8), mimeType: 'audio/mpeg' })
+    ;(await p0).release()
+    // 当前段完成后，释放的槽位仍只给一个预取（s1 未完成，s2 继续排队）
+    await Promise.resolve()
+    expect(started).toEqual([s1.spokenText, s0.spokenText])
+    resolvers.get(s1.spokenText)!({ data: new ArrayBuffer(8), mimeType: 'audio/mpeg' })
+    await vi.waitFor(() => expect(started).toEqual([s1.spokenText, s0.spokenText, s2.spokenText]))
+
+    queue.dispose()
+  })
+
   it('builds distinct cache keys for engine, voice/sourceId, rate, and text', () => {
     const k1 = buildAudioCacheKey({ engine: 'edge', voiceId: 'v1', rate: 1.0 }, '你好  世界')
     const k2 = buildAudioCacheKey({ engine: 'edge', voiceId: 'v1', rate: 1.0 }, '你好 世界')

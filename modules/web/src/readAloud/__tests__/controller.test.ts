@@ -480,6 +480,26 @@ describe('ReadAloudController state machine', () => {
     }
   })
 
+  it('ignores setting changes for engines other than the active one', async () => {
+    const net = new FakeEngine('network')
+    const sys = new FakeEngine('system')
+    const controller = new ReadAloudController({
+      settings: { ...createDefaultReadAloudSettings(), engine: 'edge' },
+      networkEngine: net,
+      systemEngine: sys,
+    })
+    await controller.start(makeChapter(0, ['第一段。', '第二段。']))
+    expect(net.playCalls).toHaveLength(1)
+    // 后台补全默认 HTTP 源 / 改系统声线不应重启正在进行的 Edge 合成
+    await controller.updateSettings({ httpSourceId: 'src-1', systemVoiceURI: 'voice-x' })
+    expect(net.playCalls).toHaveLength(1)
+    expect(controller.getSnapshot().status).toBe('playing')
+    // 当前引擎的声线变化仍会重新合成当前段
+    await controller.updateSettings({ edgeVoiceId: 'zh-CN-YunxiNeural' })
+    await vi.waitFor(() => expect(net.playCalls).toHaveLength(2))
+    controller.dispose()
+  })
+
   it('cancels in-flight chapterLoader when stop() is called during preparing', async () => {
     const net = new FakeEngine('network')
     const sys = new FakeEngine('system')

@@ -397,7 +397,16 @@ export class AudioPrefetchQueue {
   }
 
   private pumpQueue(): void {
+    // 预取最多占 maxConcurrency-1 个槽位，给当前段的 acquire 留一个：正在执行的预取不会被抢占，
+    // 否则冷缓存首播时当前段要排在已占满并发的预取之后
+    const prefetchLimit = this.maxConcurrency > 1 ? this.maxConcurrency - 1 : this.maxConcurrency
     while (this.active.size < this.maxConcurrency && this.pending.length > 0 && !this.disposed) {
+      const head = this.pending[0]
+      if (head.priority > 0 && !head.settled && !head.abortController.signal.aborted) {
+        let activePrefetches = 0
+        for (const t of this.active) if (t.priority > 0) activePrefetches++
+        if (activePrefetches >= prefetchLimit) break
+      }
       const task = this.pending.shift()!
       if (task.settled || task.abortController.signal.aborted) {
         if (this.inFlight.get(task.key) === task) {
