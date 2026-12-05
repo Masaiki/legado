@@ -47,7 +47,8 @@ const sameProgress = (a: BookProgress, b: BookProgress) =>
   a.durChapterIndex === b.durChapterIndex &&
   a.durChapterPos === b.durChapterPos
 
-const progressKey = (name: string, author: string) => JSON.stringify([name, author])
+// 服务端 JSON 省略默认值，无作者书的 author 字段缺失：与空串视为同一本书
+const progressKey = (name: string, author: string | undefined) => JSON.stringify([name, author ?? ''])
 const progressSaves = new Map<string, Promise<void>>()
 
 export const useBookStore = defineStore('book', {
@@ -187,10 +188,14 @@ export const useBookStore = defineStore('book', {
         throw new Error(errorMsg || '获取目录失败')
       }
       if (
-        generation !== this.catalogGeneration ||
         bookUrl !== this.readingBook.bookUrl ||
         (origin || '') !== (this.readingBook.origin || '')
       ) {
+        throw new Error('目录请求已失效')
+      }
+      if (generation !== this.catalogGeneration) {
+        // 期间有更新的加载（如书籍详情页迟到的目录响应）已写入同一本书的目录：以它为准
+        if (this.catalogIdentity === identity && this.catalog.length > 0) return this.catalog
         throw new Error('目录请求已失效')
       }
       this.catalog = data

@@ -67,6 +67,36 @@ describe('bookStore 进度保存与 beacon', () => {
     expect(store.progressSessions[JSON.stringify(['N', 'A'])].conflict).toBeUndefined()
   })
 
+  it('无作者书：服务端省略 author 的冲突进度也能被接受（key 视缺失为空串）', async () => {
+    const store = useBookStore()
+    store.catalog = [{ index: 0, title: '第一章' }, { index: 1, title: '第二章' }] as BookChapter[]
+    store.setReadingBook({ bookUrl: 'u', name: 'N', author: '', chapterIndex: 0, chapterPos: 0 } as never, 100)
+    store.recordReadingProgress(0, 30)
+    const foreign = { name: 'N', durChapterIndex: 1, durChapterPos: 5, durChapterTitle: '第二章', durChapterTime: 200 } as BookProgress
+    vi.spyOn(API, 'saveBookProgress')
+      .mockResolvedValueOnce({ data: { isSuccess: true, data: { status: 'conflict', progress: foreign } } } as never)
+    await store.saveBookProgress()
+    expect(store.progressSessions[JSON.stringify(['N', ''])].conflict).toEqual(foreign)
+    store.acceptProgressConflict(foreign, 1)
+    expect(store.progressSessions[JSON.stringify(['N', ''])].conflict).toBeUndefined()
+  })
+
+  it('目录请求期间同一本书的目录被更新的加载写入时，使用已写入的目录而不是报失效', async () => {
+    const store = setup()
+    store.catalog = []
+    store.catalogIdentity = ''
+    const fresh = [{ index: 0, title: '甲' }, { index: 1, title: '乙' }] as BookChapter[]
+    let resolve!: (v: unknown) => void
+    vi.spyOn(API, 'getChapterList').mockReturnValue(new Promise(r => { resolve = r }) as never)
+    const pending = store.loadWebCatalog(store.readingBook)
+    // 书籍详情页迟到的响应写入同一本书的目录并推进代次
+    store.catalog = fresh
+    store.catalogIdentity = 'u\u0000'
+    store.catalogGeneration++
+    resolve({ data: { isSuccess: true, data: [{ index: 0, title: '旧' }] } })
+    await expect(pending).resolves.toEqual(fresh)
+  })
+
   it('较新进度来自别的设备时保留冲突、停止写回', async () => {
     const store = setup()
     store.recordReadingProgress(0, 30)

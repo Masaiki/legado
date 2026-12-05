@@ -578,7 +578,8 @@ const startReading = async (targetIndex?: number) => {
 
   sessionStorage.setItem('bookUrl', book.value.bookUrl)
   sessionStorage.setItem('bookName', book.value.name)
-  sessionStorage.setItem('bookAuthor', book.value.author)
+  // 服务端 JSON 省略默认值，无作者书没有 author 字段；不能存成字符串 "undefined"
+  sessionStorage.setItem('bookAuthor', book.value.author ?? '')
   sessionStorage.setItem('chapterIndex', String(index))
   sessionStorage.setItem('baseDurChapterTime', String((book.value as Book).durChapterTime ?? 0))
   if (targetIndex === undefined) sessionStorage.setItem('serverChapterIndex', String(index))

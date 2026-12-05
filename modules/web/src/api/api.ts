@@ -60,11 +60,17 @@ export type SaveBookProgressResult = {
 const saveBookProgress = (bookProgress: GuardedBookProgress) =>
   ajax.post<LeagdoApiResponse<SaveBookProgressResult | ''>>('saveBookProgress', bookProgress)
 
-const saveBookProgressWithBeacon = (bookProgress: GuardedBookProgress) =>
-  navigator.sendBeacon(
-    new URL('saveBookProgress', legado_http_entry_point),
-    JSON.stringify(bookProgress),
-  )
+// 不用 navigator.sendBeacon：iOS Safari 的 beacon 不带已缓存的 Basic Auth（测试网关实测全部 401）。
+// keepalive fetch 与普通请求走同一凭据路径，页面隐藏/卸载后仍会发出；与 beacon 一样不等待结果。
+const saveBookProgressWithBeacon = (bookProgress: GuardedBookProgress) => {
+  void fetch(new URL('saveBookProgress', legado_http_entry_point), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bookProgress),
+    keepalive: true,
+  }).catch(error => console.warn('后台进度保存失败', error))
+  return true
+}
 
 const getGroups = () => ajax.get<LeagdoApiResponse<BookGroup[]>>('getGroups')
 
