@@ -1,0 +1,55 @@
+{
+  "title": "第一章[广告]",
+  "titleReplace": {
+    "pattern": "[广告]",
+    "replacement": " 🌟"
+  },
+  "rawContent": "第一章[广告]\n　　甲 A😀<img src='inline.jpg' style='TEXT'>乙\n\n \n　　？！\n<img src='block.jpg'>\n  甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸\n　　尾&amp;End<br>末",
+  "paragraphIndent": "　　",
+  "displayTitle": "第一章 🌟",
+  "webContent": "　　甲 A😀<img src='inline.jpg' style='TEXT'>乙\n\n \n　　？！\n<img src='block.jpg'>\n  甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸\n　　尾&amp;End<br>末",
+  "webParagraphStarts": [
+    0,
+    10,
+    12,
+    17,
+    19,
+    82
+  ],
+  "webLegacyProgress": [
+    9,
+    11,
+    16,
+    18,
+    81,
+    98
+  ],
+  "nativeText": "第一章 🌟\n　　甲 A😀▩乙\n　　\n　　？！\n 　　甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸\n　　尾&End\n　　末\n",
+  "nativeBodyLineStarts": [
+    7,
+    17,
+    20,
+    25,
+    26,
+    89,
+    97
+  ],
+  "nativeBodyLineParagraphNumbers": [
+    1,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "nativeReadAloudStarts": [
+    0,
+    7,
+    17,
+    20,
+    25,
+    89,
+    97
+  ]
+}

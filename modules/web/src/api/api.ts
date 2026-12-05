@@ -46,16 +46,25 @@ const getReadConfig = async (http_url = legado_http_entry_point) => {
 const saveReadConfig = (config: webReadConfig) =>
   ajax.post<LeagdoApiResponse<unknown>>('saveReadConfig', config)
 
-const saveBookProgress = (bookProgress: BookProgress) =>
-  ajax.post<LeagdoApiResponse<unknown>>('saveBookProgress', bookProgress)
+export type GuardedBookProgress = BookProgress & {
+  baseDurChapterTime: number
+  writeMode: 'auto' | 'force'
+}
 
-const saveBookProgressWithBeacon = (bookProgress: BookProgress) => {
-  if (!bookProgress) return
+export type SaveBookProgressResult = {
+  status: 'saved' | 'conflict'
+  progress: BookProgress
+  cloud: 'uploaded' | 'skipped' | 'failed' | 'disabled'
+}
+
+const saveBookProgress = (bookProgress: GuardedBookProgress) =>
+  ajax.post<LeagdoApiResponse<SaveBookProgressResult | ''>>('saveBookProgress', bookProgress)
+
+const saveBookProgressWithBeacon = (bookProgress: GuardedBookProgress) =>
   navigator.sendBeacon(
     new URL('saveBookProgress', legado_http_entry_point),
     JSON.stringify(bookProgress),
   )
-}
 
 const getGroups = () => ajax.get<LeagdoApiResponse<BookGroup[]>>('getGroups')
 
@@ -107,16 +116,45 @@ const getChapterList = (book: CatalogBookMetadata) =>
 const refreshToc = (book: CatalogBookMetadata) =>
   ajax.get<LeagdoApiResponse<BookChapter[]>>('refreshToc?' + catalogQuery(book))
 
-const getBookContent = (
+export type BookOffsetParagraph = {
+  index: number
+  text: string
+  nativeStart: number
+  nativeEnd: number
+  exact: boolean
+}
+
+export type BookContentOffsetMap = {
+  offsetVersion: 1
+  content: string
+  displayTitle: string
+  bodyOffset: number
+  revision: string
+  exact: boolean
+  paragraphs: BookOffsetParagraph[]
+}
+
+const bookContentQuery = (
   bookUrl: string,
   origin: string | undefined,
   chapterIndex: number,
-  refresh = false,
+  refresh: boolean,
 ) => {
   const params = new URLSearchParams({ url: bookUrl, index: String(chapterIndex) })
   if (origin) params.set('origin', origin)
   if (refresh) params.set('refresh', 'true')
-  return ajax.get<LeagdoApiResponse<string>>('getBookContent?' + params.toString())
+  return params
+}
+
+const getBookContent = (bookUrl: string, origin: string | undefined, chapterIndex: number, refresh = false) =>
+  ajax.get<LeagdoApiResponse<string>>('getBookContent?' + bookContentQuery(bookUrl, origin, chapterIndex, refresh))
+
+const getBookContentWithOffsetMap = (
+  bookUrl: string, origin: string | undefined, chapterIndex: number, refresh = false,
+) => {
+  const params = bookContentQuery(bookUrl, origin, chapterIndex, refresh)
+  params.set('offsetMap', 'v1')
+  return ajax.get<LeagdoApiResponse<BookContentOffsetMap | string>>('getBookContent?' + params)
 }
 
 const search = (
@@ -357,6 +395,7 @@ export default {
   getChapterList,
   refreshToc,
   getBookContent,
+  getBookContentWithOffsetMap,
   search,
   saveBook,
   deleteBook,

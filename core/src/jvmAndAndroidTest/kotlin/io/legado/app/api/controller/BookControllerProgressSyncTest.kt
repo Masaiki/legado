@@ -9,6 +9,7 @@ import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.BookSource
+import io.legado.app.help.book.BookContent
 import io.legado.app.help.book.BookHelpAccessor
 import io.legado.app.help.book.BookHelpProviders
 import io.legado.app.help.book.ContentProcessorAccessor
@@ -17,7 +18,11 @@ import io.legado.app.help.config.AppConfigAccessor
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.utils.GSON
 import io.legado.app.utils.toJson
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -214,7 +219,10 @@ class BookControllerProgressSyncTest {
                     durChapterTitle = "第三章",
                 )
             )
-            assertTrue(BookController.saveBookProgress(saveJson).isSuccess)
+            val legacy = BookController.saveBookProgress(saveJson)
+            assertTrue(legacy.isSuccess)
+            assertEquals("", legacy.data)
+            assertEquals(80, db.bookDao.getBook(shelfUrl)?.durChapterPos)
             // saveBookProgress 后窗口期内直接读正文不再触发回拉
             assertTrue(
                 BookController.getBookContent(
@@ -223,6 +231,110 @@ class BookControllerProgressSyncTest {
             )
             assertEquals(0, fakePort.bookFetchCalls)
         }
+
+    @Test
+    fun offsetMapKeepsLegacyContentAndBindsRevisionToLayout() = runBlocking {
+        val bookUrl = "https://src.example/offset"
+        db.bookDao.insert(shelfBook(bookUrl, 0, 0, 100, "第一章"))
+        insertChapters(bookUrl, 1)
+        val request = mapOf("url" to listOf(bookUrl), "index" to listOf("0"))
+        val mappedRequest = request + ("offsetMap" to listOf("v1"))
+        try {
+            val legacy = BookController.getBookContent(request)
+            assertEquals("正文内容", legacy.data)
+            val fallback = BookController.getBookContent(mappedRequest).data as Map<*, *>
+            assertEquals(legacy.data, fallback["content"])
+            assertEquals("第1章", fallback["displayTitle"])
+            assertEquals(4, fallback["bodyOffset"])
+            assertEquals(false, fallback["exact"])
+            assertEquals(16, (fallback["revision"] as String).length)
+
+            BookOffsetMap.register { _, _, _, _ ->
+                BookOffsetMap.Layout(0, listOf(BookOffsetParagraph(0, "正文内容", 0, 4, true)), listOf("hidden"))
+            }
+            val exact = BookController.getBookContent(mappedRequest)
+            val data = exact.data as Map<*, *>
+            assertEquals(legacy.data, data["content"])
+            assertEquals(0, data["bodyOffset"])
+            assertEquals(true, data["exact"])
+            assertTrue(fallback["revision"] != data["revision"])
+            assertTrue(exact.toJsonString().contains(""""nativeStart":0"""))
+        } finally {
+            BookOffsetMap.register(null)
+        }
+    }
+
+    @Test
+    fun guardedSaveRejectsStaleBaseAndReturnsNewestSide() = runBlocking {
+        val book = shelfBook("https://src.example/guarded", 0, 10, 200, "第一章")
+        db.bookDao.insert(book)
+        fakePort.remoteByBookUrl[book.bookUrl] = BookProgress(book).copy(durChapterPos = 30, durChapterTime = 300)
+        val attempted = BookProgress(book).copy(durChapterPos = 5, durChapterTime = 400)
+        val result = saveGuarded(attempted, 100)
+        assertEquals("conflict", result["status"])
+        assertEquals(fakePort.remoteByBookUrl[book.bookUrl], result["progress"])
+        assertEquals(10, db.bookDao.getBook(book.bookUrl)?.durChapterPos)
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+    }
+
+    @Test
+    fun forceOverwritesDifferentPositionsAndUploads() = runBlocking {
+        val book = shelfBook("https://src.example/force", 0, 10, 200, "第一章")
+        db.bookDao.insert(book)
+        fakePort.remoteByBookUrl[book.bookUrl] = BookProgress(book).copy(durChapterPos = 30, durChapterTime = 300)
+        val attempted = BookProgress(book).copy(durChapterPos = 5, durChapterTime = 400)
+        val result = saveGuarded(attempted, 100, "force")
+        assertEquals("saved", result["status"])
+        assertEquals("uploaded", result["cloud"])
+        assertEquals(attempted, BookProgress(db.bookDao.getBook(book.bookUrl)!!))
+        assertEquals(listOf(attempted), fakePort.uploads)
+    }
+
+    @Test
+    fun cloudReadFailurePersistsLocallyWithoutUploading() = runBlocking {
+        val book = shelfBook("https://src.example/offline", 0, 10, 200, "第一章")
+        db.bookDao.insert(book)
+        fakePort.throwOnBookFetch = true
+        val attempted = BookProgress(book).copy(durChapterPos = 15, durChapterTime = 400)
+        val result = saveGuarded(attempted, 200)
+        assertEquals("saved", result["status"])
+        assertEquals("skipped", result["cloud"])
+        assertEquals(attempted, BookProgress(db.bookDao.getBook(book.bookUrl)!!))
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+    }
+
+    @Test
+    fun concurrentWritesForTheSameBookRecheckTheBaseInsideTheLock() = runBlocking {
+        val book = shelfBook("https://src.example/concurrent", 0, 10, 200, "第一章")
+        db.bookDao.insert(book)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fakePort.beforeFetch = {
+            entered.complete(Unit)
+            release.await()
+        }
+        val initial = BookProgress(book)
+        val first = async { saveGuarded(initial.copy(durChapterPos = 15, durChapterTime = 300), 200) }
+        entered.await()
+        val second = async(start = CoroutineStart.UNDISPATCHED) {
+            saveGuarded(initial.copy(durChapterPos = 20, durChapterTime = 400), 200)
+        }
+        yield()
+        assertEquals(1, fakePort.bookFetchCalls)
+        release.complete(Unit)
+        assertEquals("saved", first.await()["status"])
+        assertEquals("conflict", second.await()["status"])
+        assertEquals(15, db.bookDao.getBook(book.bookUrl)?.durChapterPos)
+        assertEquals(1, fakePort.uploads.size)
+    }
+
+    private suspend fun saveGuarded(progress: BookProgress, base: Long, mode: String = "auto"): Map<*, *> {
+        val body = GSON.toJson(progress).dropLast(1) +
+            ""","baseDurChapterTime":$base,"writeMode":"$mode"}"""
+        val response = BookController.saveBookProgress(body)
+        assertTrue(response.toJsonString(), response.isSuccess)
+        return response.data as Map<*, *>
+    }
 
     private fun shelfBook(
         bookUrl: String,
@@ -263,6 +375,8 @@ class BookControllerProgressSyncTest {
         var shelfSyncCalls: Int = 0
         var bookFetchCalls: Int = 0
         var throwOnBookFetch: Boolean = false
+        var beforeFetch: suspend () -> Unit = {}
+        val uploads = mutableListOf<BookProgress>()
         var shelfUpdate: BookProgress? = null
         val remoteByBookUrl = mutableMapOf<String, BookProgress>()
 
@@ -287,8 +401,14 @@ class BookControllerProgressSyncTest {
 
         override suspend fun fetchBookProgress(book: Book): BookProgress? {
             bookFetchCalls++
+            beforeFetch()
             if (throwOnBookFetch) error("simulated network error")
             return remoteByBookUrl[book.bookUrl]
+        }
+
+        override suspend fun uploadBookProgress(progress: BookProgress): Boolean {
+            uploads.add(progress)
+            return true
         }
 
         override fun currentTimeMillis(): Long = now
@@ -321,6 +441,8 @@ class BookControllerProgressSyncTest {
     ) { _, method, args ->
         when (method.name) {
             "getContent" -> args?.getOrNull(2)?.toString() ?: ""
+            "getBookContent" -> BookContent(false, listOf(args?.getOrNull(2)?.toString().orEmpty()), null)
+            "getTitleReplaceRules" -> emptyList<Any>()
             else -> defaultReturn(method.returnType)
         }
     } as ContentProcessorAccessor

@@ -1,5 +1,6 @@
 package io.legado.app.help.config
 
+import io.legado.app.ui.book.read.page.provider.registerNativeBookOffsetMap
 import io.legado.app.api.controller.registerNativeBookControllerProviders
 import io.legado.app.constant.registerNativeAndroidId
 import io.legado.app.data.registerIosAppDbAccessor
@@ -179,6 +180,7 @@ fun registerIosProviders() {
 
     // 2.5.1 阅读配置 provider (readConfig.json / shareReadConfig.json, 供 BackupShared 备份/恢复)
     ReadBookConfigProviders.register(ReadBookConfigShared(PreferenceProviders.get()))
+    registerNativeBookOffsetMap()
 
     // 2.6 默认数据 provider (composeResources files/defaultData, 供 DefaultDataShared 装载默认规则)
     registerComposeDefaultDataResourceProvider()

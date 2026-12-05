@@ -1,5 +1,6 @@
 package io.legado.app
 
+import io.legado.app.ui.book.read.page.provider.registerNativeBookOffsetMap
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationChannel
@@ -324,6 +325,7 @@ class App : Application() {
             ReadBookConfigShared(PreferenceProviders.get())
         )
         CrashHandler(this)
+        registerNativeBookOffsetMap()
         // 异常退出标记 (对照原版 LocalConfig.appCrash): 须在启动期崩溃提示读取之前注册。
         // 同时看偏好与信号路径写的标记文件 —— 原生崩溃只能落文件 (信号上下文不能写偏好)
         registerAndroidCrashMarkerProvider(this)

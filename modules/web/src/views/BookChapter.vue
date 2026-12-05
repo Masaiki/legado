@@ -134,6 +134,8 @@
               :chapterIndex="data.index"
               :contents="data.content"
               :title="data.title"
+              :offsetMap="data.offsetMap"
+              :progressEnabled="scrollProgressEnabled"
               :spacing="store.config.spacing"
               :fontSize="fontSize"
               :fontFamily="fontFamily"
@@ -155,6 +157,7 @@
 import jump from '@/plugins/jump'
 import settings from '@/config/themeConfig'
 import API from '@api'
+import type { BookContentOffsetMap } from '@/api/api'
 import { useLoading } from '@/hooks/loading'
 import { useThrottleFn } from '@vueuse/shared'
 import { isNullOrBlank } from '@/utils/utils'
@@ -174,7 +177,7 @@ const {
   catalog,
   miniInterface,
   showContent,
-  bookProgress,
+  progressConflict,
   theme,
   isNight,
 } = storeToRefs(store)
@@ -184,9 +187,7 @@ const readSettingsVisible = ref(false)
 
 const onSelectCatalogChapter = (index: number) => {
   popCataVisible.value = false
-  chapterIndex.value = index
-  getContent(index)
-  store.saveBookProgress()
+  navigateToChapter(index)
 }
 
 const bookType = ref<number>(0)
@@ -220,7 +221,29 @@ watch(
   { deep: 1 },
 )
 
-const chapterData = ref<{ index: number; content: string[]; title: string; rawContent?: string }[]>([])
+const chapterData = ref<{
+  index: number
+  content: string[]
+  title: string
+  rawContent?: string
+  offsetMap?: BookContentOffsetMap
+}[]>([])
+const userScrolling = ref(false)
+const scrollProgressEnabled = computed(() => userScrolling.value && store.progressOwner === 'scroll')
+let progressEpoch = 0
+watch(() => store.progressOwner, () => {
+  userScrolling.value = false
+  progressEpoch++
+}, { flush: 'sync' })
+let mappingWarningShown = false
+
+const onScrollbarPointer = (event: PointerEvent) => {
+  if (event.clientX >= document.documentElement.clientWidth) allowUserScrollProgress()
+}
+
+const allowUserScrollProgress = () => {
+  if (store.progressOwner === 'scroll' && showContent.value) userScrolling.value = true
+}
 
 const currentChapterItem = computed(() => {
   return chapterData.value.find(c => c.index === chapterIndex.value) || chapterData.value[0]
@@ -268,7 +291,6 @@ const loadMore = () => {
   const index = chapterData.value.slice(-1)[0].index
   if (catalog.value.length - 1 > index) {
     getContent(index + 1, false)
-    store.saveBookProgress()
   }
 }
 const onReachBottom = (entries: IntersectionObserverEntry[]) => {
@@ -334,6 +356,7 @@ const scrollPageUp = () => {
   if (currentScroll <= 10) {
     toPreChapter()
   } else {
+    allowUserScrollProgress()
     jump(0 - document.documentElement.clientHeight + 100, {
       duration: store.config.jumpDuration || 300,
     })
@@ -346,6 +369,7 @@ const scrollPageDown = () => {
   if (currentScroll >= maxScroll - 10) {
     toNextChapter()
   } else {
+    allowUserScrollProgress()
     jump(document.documentElement.clientHeight - 100, {
       duration: store.config.jumpDuration || 300,
     })
@@ -437,8 +461,14 @@ watch(
 )
 const top = ref()
 const bottom = ref()
-const toTop = () => jump(top.value)
-const toBottom = () => jump(bottom.value)
+const toTop = () => {
+  allowUserScrollProgress()
+  jump(top.value)
+}
+const toBottom = () => {
+  allowUserScrollProgress()
+  jump(bottom.value)
+}
 
 const router = useRouter()
 const toShelf = () => router.push('/shelf')
@@ -453,16 +483,23 @@ const goBack = () => {
 let contentGeneration = 0
 
 const noPoint = ref(true)
-const getContent = (index: number, reloadChapter = true, chapterPos = 0, refresh = false) => {
+const getContent = (
+  index: number, reloadChapter = true, position = 0, refresh = false, recordChapter = false,
+) => {
   if (catalog.value.length === 0) {
     console.warn('[BookChapter] 目录尚未就绪，暂不获取正文')
     return
   }
   const currentGeneration = ++contentGeneration
+  const loadingProgressEpoch = progressEpoch
   if (reloadChapter) {
+    userScrolling.value = false
     store.setShowContent(false)
     jump(top.value, { duration: 0 })
-    saveReadingBookProgressToBrowser(index, chapterPos)
+    if (store.progressOwner === 'scroll') {
+      chapterIndex.value = index
+      chapterPos.value = position
+    }
     chapterData.value = []
   }
   const bookUrl = store.readingBook.bookUrl
@@ -471,20 +508,33 @@ const getContent = (index: number, reloadChapter = true, chapterPos = 0, refresh
   const title = chapterItem?.title || ''
   const targetChapterIndex = chapterItem?.index ?? index
 
+  const load = effectiveMode.value === 'text' ? API.getBookContentWithOffsetMap : API.getBookContent
   loadingWrapper(
-    API.getBookContent(bookUrl, store.readingBook.origin, targetChapterIndex, refresh).then(
+    load(bookUrl, store.readingBook.origin, targetChapterIndex, refresh).then(
       res => {
         if (currentGeneration !== contentGeneration || bookUrl !== store.readingBook.bookUrl) {
           return
         }
-        if (reloadChapter && index !== chapterIndex.value) {
+        if (reloadChapter && store.progressOwner === 'scroll' && index !== chapterIndex.value) {
           return
         }
         if (res.data.isSuccess) {
-          const data = res.data.data
+          const result = res.data.data
+          const offsetMap = typeof result === 'string' ? undefined : result
+          const data = offsetMap?.content ?? String(result)
           const content = data.split(/\n+/)
-          chapterData.value.push({ index, content, title, rawContent: data })
-          if (reloadChapter && effectiveMode.value === 'text') toChapterPos(chapterPos)
+          chapterData.value.push({ index, content, title: offsetMap?.displayTitle ?? title, rawContent: data, offsetMap })
+          if (reloadChapter && effectiveMode.value === 'text') {
+            if (!offsetMap?.exact && !mappingWarningShown) {
+              mappingWarningShown = true
+              toast.warning('该书进度只能按章同步')
+            }
+            toChapterPos(position)
+          }
+          if (recordChapter && store.progressOwner === 'scroll' && loadingProgressEpoch === progressEpoch) {
+            store.recordReadingProgress(index, 0)
+            void store.saveBookProgress()
+          }
         } else {
           toast.error(res.data.errorMsg)
           const content = [res.data.errorMsg]
@@ -501,7 +551,7 @@ const getContent = (index: number, reloadChapter = true, chapterPos = 0, refresh
         if (currentGeneration !== contentGeneration || bookUrl !== store.readingBook.bookUrl) {
           return
         }
-        if (reloadChapter && index !== chapterIndex.value) {
+        if (reloadChapter && store.progressOwner === 'scroll' && index !== chapterIndex.value) {
           return
         }
         const content = ['获取章节内容失败！']
@@ -529,66 +579,73 @@ const toChapterPos = (pos: number) => {
 }
 
 const onComicPageChange = (_cIndex: number, pageIndex: number) => {
-  saveReadingBookProgressToBrowser(chapterIndex.value, pageIndex)
+  store.recordReadingProgress(chapterIndex.value, pageIndex)
   saveBookProgressThrottle()
 }
 
 const onAudioProgress = (posSec: number, targetChapterIndex?: number) => {
-  if (typeof targetChapterIndex === 'number' && targetChapterIndex !== chapterIndex.value) {
-    return
-  }
-  saveReadingBookProgressToBrowser(chapterIndex.value, posSec)
+  if (typeof targetChapterIndex === 'number' && targetChapterIndex !== chapterIndex.value) return
+  store.recordReadingProgress(chapterIndex.value, posSec)
   saveBookProgressThrottle()
 }
 
 const saveBookProgressThrottle = useThrottleFn(
   () => store.saveBookProgress(),
   60000,
+  true,
 )
 
 const onReadedLengthChange = (index: number, pos: number) => {
-  saveReadingBookProgressToBrowser(index, pos)
+  if (!scrollProgressEnabled.value) return
+  store.recordReadingProgress(index, pos)
   saveBookProgressThrottle()
 }
 
 watchEffect(() => {
-  document.title = catalog.value[chapterIndex.value]?.title || document.title
+  document.title = currentChapterTitle.value || document.title
 })
 
-const saveReadingBookProgressToBrowser = (index: number, pos: number) => {
-  chapterIndex.value = index
-  chapterPos.value = pos
+const onPageHide = () => store.flushBookProgressBeacon()
+const onVisibilityChange = () => {
+  if (document.visibilityState === 'hidden') onPageHide()
+  else void store.saveBookProgress()
 }
 
-const onVisibilityChange = () => {
-  const _bookProgress = bookProgress.value
-  if (document.visibilityState == 'hidden' && _bookProgress) {
-    store.saveBookProgress()
-  }
+const navigateToChapter = (index: number) => {
+  if (!catalog.value[index] || store.progressOwner !== 'scroll') return
+  void store.saveBookProgress()
+  store.setContentLoading(true)
+  getContent(index, true, 0, false, true)
 }
 
 const toNextChapter = () => {
-  store.setContentLoading(true)
-  const index = chapterIndex.value + 1
-  if (typeof catalog.value[index] !== 'undefined') {
-    toast.info('下一章')
-    getContent(index)
-    store.saveBookProgress()
-  } else {
-    toast.error('本章是最后一章')
-  }
+  if (chapterIndex.value + 1 < catalog.value.length) navigateToChapter(chapterIndex.value + 1)
+  else toast.info('本章是最后一章')
 }
 const toPreChapter = () => {
-  store.setContentLoading(true)
-  const index = chapterIndex.value - 1
-  if (typeof catalog.value[index] !== 'undefined') {
-    toast.info('上一章')
-    getContent(index)
-    store.saveBookProgress()
-  } else {
-    toast.error('本章是第一章')
-  }
+  if (chapterIndex.value > 0) navigateToChapter(chapterIndex.value - 1)
+  else toast.info('本章是第一章')
 }
+
+const progressReady = ref(false)
+let promptedConflict: typeof progressConflict.value
+watch([progressConflict, progressReady, () => store.progressOwner], async ([progress, ready, owner]) => {
+  if (!progress || progress === promptedConflict || !ready || owner !== 'scroll') return
+  promptedConflict = progress
+  const decision = await msgbox.confirm('另一设备有新进度', '阅读进度', {
+    confirmButtonText: '跳转',
+    cancelButtonText: '暂留',
+  }).catch(() => 'cancel')
+  if (decision !== 'confirm' || !isComponentMounted || store.progressConflict !== progress) return
+  const index = catalog.value.findIndex((chapter, i) => (chapter.index ?? i) === progress.durChapterIndex)
+  if (index < 0) {
+    toast.warning('当前目录找不到另一设备的章节')
+    return
+  }
+  if (store.progressOwner !== 'scroll') return
+  store.acceptProgressConflict(progress, index)
+  getContent(index, true, progress.durChapterPos)
+})
 
 let canJump = true
 const handleKeyPress = (event: KeyboardEvent) => {
@@ -611,6 +668,7 @@ const handleKeyPress = (event: KeyboardEvent) => {
         toast.warning('已到达页面顶部')
       } else {
         canJump = false
+        allowUserScrollProgress()
         jump(0 - document.documentElement.clientHeight + 100, {
           duration: store.config.jumpDuration,
           callback: () => (canJump = true),
@@ -628,6 +686,7 @@ const handleKeyPress = (event: KeyboardEvent) => {
         toast.warning('已到达页面底部')
       } else {
         canJump = false
+        allowUserScrollProgress()
         jump(document.documentElement.clientHeight - 100, {
           duration: store.config.jumpDuration,
           callback: () => (canJump = true),
@@ -638,6 +697,7 @@ const handleKeyPress = (event: KeyboardEvent) => {
 }
 
 const ignoreKeyPress = (event: KeyboardEvent) => {
+  if (['PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) allowUserScrollProgress()
   if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
     event.preventDefault()
     event.stopPropagation()
@@ -769,6 +829,7 @@ onMounted(async () => {
   const storedBookType = Number(sessionStorage.getItem('bookType') || 0)
   const storedBookCover = sessionStorage.getItem('bookCover') || ''
   const shelfBook = store.shelf.find(b => b.bookUrl === bookUrl)
+  const base = Number(sessionStorage.getItem('baseDurChapterTime') ?? shelfBook?.durChapterTime ?? 0)
 
   bookType.value = storedBookType || shelfBook?.type || 0
   const cover = storedBookCover || shelfBook?.customCoverUrl || shelfBook?.coverUrl || ''
@@ -796,11 +857,23 @@ onMounted(async () => {
   window.addEventListener('resize', onResize)
   loadingWrapper(
     store.loadWebCatalog(book).then(chapters => {
-      store.setReadingBook(book)
-      getContent(chapterIndex, true, chapterPos)
+      const serverIndex = Number(sessionStorage.getItem('serverChapterIndex'))
+      const resolvedIndex = sessionStorage.getItem('serverChapterIndex') !== null
+        ? chapters.findIndex((chapter, index) => (chapter.index ?? index) === serverIndex)
+        : chapterIndex
+      sessionStorage.removeItem('serverChapterIndex')
+      const index = chapters[resolvedIndex] ? resolvedIndex : 0
+      const pos = index === resolvedIndex ? chapterPos : 0
+      store.setReadingBook({ ...book, chapterIndex: index, chapterPos: pos }, base)
+      progressReady.value = true
+      getContent(index, true, pos)
       window.addEventListener('keyup', handleKeyPress)
       window.addEventListener('keydown', ignoreKeyPress)
       document.addEventListener('visibilitychange', onVisibilityChange)
+      window.addEventListener('pagehide', onPageHide)
+      window.addEventListener('wheel', allowUserScrollProgress, { passive: true })
+      window.addEventListener('touchmove', allowUserScrollProgress, { passive: true })
+      window.addEventListener('pointerdown', onScrollbarPointer, { passive: true })
       scrollObserver = new IntersectionObserver(onReachBottom, {
         rootMargin: '-100% 0% 20% 0%',
       })
@@ -808,7 +881,7 @@ onMounted(async () => {
         scrollObserver.observe(loading.value)
       }
       document.title = '...'
-      document.title = (name as string) + ' | ' + chapters[chapterIndex].title
+      document.title = name + ' | ' + (chapters[index]?.title ?? '')
     }),
   )
 })
@@ -822,6 +895,11 @@ onUnmounted(() => {
   window.removeEventListener('keydown', ignoreKeyPress)
   window.removeEventListener('resize', onResize)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('pagehide', onPageHide)
+  window.removeEventListener('wheel', allowUserScrollProgress)
+  window.removeEventListener('touchmove', allowUserScrollProgress)
+  window.removeEventListener('pointerdown', onScrollbarPointer)
+  void store.saveBookProgress()
   readSettingsVisible.value = false
   popCataVisible.value = false
   scrollObserver?.disconnect()
