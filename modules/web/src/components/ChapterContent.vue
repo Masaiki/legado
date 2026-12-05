@@ -4,7 +4,14 @@
     v-for="(para, index) in contents"
     :key="index"
     ref="paragraphRef"
+    class="chapter-para"
+    :class="{ 'is-read-aloud-active': isActiveParagraph(index) }"
+    :data-paragraph-index="index"
     :data-chapterpos="canSyncParagraphs ? offsetMap?.paragraphs[index]?.nativeStart : undefined"
+    @pointerdown="onParaPointerDown($event, index)"
+    @pointermove="onParaPointerMove($event)"
+    @pointerup="cancelParaLongPress"
+    @pointercancel="cancelParaLongPress"
   >
     <img
       class="full"
@@ -14,6 +21,20 @@
       loading="lazy"
     />
     <p v-else :style="{ fontFamily, fontSize }" v-html="replaceImage(para)" @error.capture="handleImgLoadError" />
+    <button
+      v-if="readAloudEnabled"
+      type="button"
+      class="para-read-aloud-btn"
+      aria-label="从该段开始朗读"
+      title="从该段开始朗读"
+      :data-testid="`para-read-btn-${index}`"
+      @click.stop="emit('startReadAloudFromParagraph', props.chapterIndex, index)"
+    >
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M3 18v-6a9 9 0 0 1 18 0v6" />
+        <path stroke-linecap="round" stroke-linejoin="round" d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+      </svg>
+    </button>
   </div>
 </template>
 
@@ -39,6 +60,8 @@ const props = defineProps<{
   fontFamily: string
   fontSize: string
   hasImageDecode?: boolean
+  activeParagraphIndex?: number | null
+  readAloudEnabled?: boolean
 }>()
 
 const imgPattern = /<img[^>]*src=['"]([^'"]*(?:['"][^>]+\})?)['"][^>]*>/g
@@ -127,11 +150,66 @@ const scrollToReadedLength = (length: number) => {
     }
   }
 }
+const isActiveParagraph = (index: number) =>
+  props.readAloudEnabled === true && props.activeParagraphIndex === index
+
+const scrollToParagraphVisible = (paragraphIndex: number, bottomObstructionPx = 96) => {
+  const target = paragraphRef.value?.[paragraphIndex]
+  if (!target) return
+  const rect = target.getBoundingClientRect()
+  const topSafe = 68
+  const bottomSafe = Math.max(topSafe + 60, window.innerHeight - bottomObstructionPx)
+  if (rect.top >= topSafe && rect.bottom <= bottomSafe) {
+    return
+  }
+  const delta =
+    rect.top < topSafe
+      ? rect.top - topSafe - 16
+      : rect.bottom - bottomSafe + 16
+  window.scrollBy({ top: delta, behavior: 'smooth' })
+}
+
+let longPressTimer: ReturnType<typeof setTimeout> | null = null
+let longPressOrigin: { x: number; y: number } | null = null
+
+const cancelParaLongPress = () => {
+  if (longPressTimer) {
+    clearTimeout(longPressTimer)
+    longPressTimer = null
+  }
+  longPressOrigin = null
+}
+
+const onParaPointerDown = (event: PointerEvent, index: number) => {
+  if (!props.readAloudEnabled || event.button !== 0) return
+  if ((event.target as HTMLElement)?.closest('.para-read-aloud-btn')) return
+  cancelParaLongPress()
+  longPressOrigin = { x: event.clientX, y: event.clientY }
+  longPressTimer = setTimeout(() => {
+    cancelParaLongPress()
+    emit('startReadAloudFromParagraph', props.chapterIndex, index)
+  }, 550)
+}
+
+const onParaPointerMove = (event: PointerEvent) => {
+  if (!longPressOrigin) return
+  if (
+    Math.abs(event.clientX - longPressOrigin.x) > 8 ||
+    Math.abs(event.clientY - longPressOrigin.y) > 8
+  ) {
+    cancelParaLongPress()
+  }
+}
+
 defineExpose({
   scrollToReadedLength,
+  scrollToParagraphVisible,
 })
 let intersectionObserver: IntersectionObserver | null = null
-const emit = defineEmits(['readedLengthChange'])
+const emit = defineEmits<{
+  readedLengthChange: [chapterIndex: number, position: number]
+  startReadAloudFromParagraph: [chapterIndex: number, paragraphIndex: number]
+}>()
 onMounted(() => {
   intersectionObserver = new IntersectionObserver(
     entries => {
@@ -153,12 +231,55 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  cancelParaLongPress()
   intersectionObserver?.disconnect()
   intersectionObserver = null
 })
 </script>
 
 <style lang="scss" scoped>
+.chapter-para {
+  position: relative;
+  padding: 2px 28px 2px 10px;
+  margin-left: -10px;
+  border-radius: 6px;
+  transition: background-color 0.2s ease;
+
+  &.is-read-aloud-active {
+    background: rgba(64, 158, 255, 0.14);
+    box-shadow: inset 3px 0 0 var(--web-primary, #409eff);
+  }
+
+  &:hover .para-read-aloud-btn,
+  &:focus-within .para-read-aloud-btn,
+  &.is-read-aloud-active .para-read-aloud-btn {
+    opacity: 0.85;
+  }
+}
+
+.para-read-aloud-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--web-primary, #409eff);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+
+  &:focus-visible {
+    opacity: 1;
+    outline: 2px solid var(--web-primary, #409eff);
+  }
+}
 .title {
   margin-bottom: 57px;
   font:
