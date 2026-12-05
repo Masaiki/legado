@@ -119,19 +119,12 @@ class SkiaTextMeasurer(
      * 肤色修饰符单独画成一块色板)。安卓 `getTextWidthsCompat` 走 Minikin 成形, 整簇宽记在首位、
      * 其余补 0, 这里对齐同一口径。零宽的组合记号本来就按 0 宽并簇, 不受影响。
      *
-     * 跳过条件: 串内没有码位 >= U+0300 时不可能出现多码位簇 (Grapheme_Extend / SpacingMark /
-     * Prepend / ZWJ / 区域指示符的最小码位都在 U+0300 之上), 纯 ASCII 文本不进 ICU。
+     * 跳过条件: 串内每个字符都 [isStandaloneChar] 时不可能出现多码位簇, 不进 ICU ——
+     * 中文正文几乎全部落在这里, 只有夹了 emoji / 组合记号等的行才走迭代。
      */
     private fun collapseGraphemeClusters(text: String, widths: FloatArray) {
         if (text.length < 2 || widths.size < text.length) return
-        var mayCluster = false
-        for (c in text) {
-            if (c.code >= 0x0300) {
-                mayCluster = true
-                break
-            }
-        }
-        if (!mayCluster) return
+        if (text.all(::isStandaloneChar)) return
         val bi = graphemeIterator
         bi.setText(text)
         var start = bi.first()
@@ -224,7 +217,23 @@ class SkiaTextMeasurer(
 
     companion object {
 
-        /** `[start, end)` 内的码位数 (无 String.codePointCount, 手工数代理对)。 */
+        /**
+     * 字符必然自成一个字素簇, 且不会与后一字符并簇 (UAX#29 里既不是 Extend/SpacingMark/ZWJ,
+     * 也不是 Prepend、谚文字母、区域指示符或代理对)。后一字符若是组合记号, 由它自己判为非独立。
+     * 只收常见区段, 收得窄不影响正确性 (区段外一律走迭代)。
+     */
+    private fun isStandaloneChar(c: Char): Boolean {
+        val code = c.code
+        return code < 0x0300 || // ASCII / 拉丁-1 (组合记号从 U+0300 起)
+            code in 0x2010..0x2027 || code in 0x2030..0x205E || // 常用标点 (不含 ZWJ 等格式字符)
+            code in 0x3000..0x3029 || code in 0x3030..0x303F || // CJK 符号标点 (不含 U+302A..302F 声调记号)
+            code in 0x3041..0x3096 || code in 0x309B..0x30FF || // 假名 (不含 U+3099/309A 浊点组合符)
+            code in 0x3400..0x4DBF || code in 0x4E00..0x9FFF || // CJK 统一表意 (含扩展 A)
+            code in 0xAC00..0xD7A3 || // 谚文音节
+            code in 0xFF01..0xFF9D // 全角 ASCII / 半角片假名 (不含 U+FF9E/FF9F 浊点)
+    }
+
+    /** `[start, end)` 内的码位数 (无 String.codePointCount, 手工数代理对)。 */
         private fun codePointCount(text: String, start: Int, end: Int): Int {
             var n = 0
             var i = start
