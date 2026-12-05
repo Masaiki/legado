@@ -104,7 +104,9 @@ object FileBookLocalImportShared {
         val written = runCatching {
             val input = accessor.openLocalFileRef(first) ?: return@runCatching false
             try {
-                BitmapProviders.get().decodeStreamAndCompressToJpeg(input, File(coverPath), 90)
+                BitmapProviders.get().decodeStreamAndCompressToJpeg(
+                    input, File(resolveStoredLocalPath(coverPath)), 90,
+                )
             } finally {
                 runCatching { input.close() }
             }

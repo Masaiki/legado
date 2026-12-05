@@ -1,122 +1,131 @@
 package io.legado.app.help.book
 
+import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.help.coroutine.IoDispatcher
-import io.legado.app.help.file.AppFilesDirs
 import io.legado.app.help.file.nativeResolveStoredRef
 import io.legado.app.help.file.nativeStoredLocalRef
+import io.legado.app.help.file.storedRefRoot
 import io.legado.app.model.fileBook.FileBookProviders
+import io.legado.app.model.fileBook.resolveStoredLocalPath
 import io.legado.app.utils.File
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 
 /**
- * 旧数据迁移: 把沙盒内本地书的绝对 `file://` 地址改成 [nativeStoredLocalRef] 的相对引用。
+ * 旧数据迁移: 把落库的容器内绝对路径 (bookUrl / origin / 章节地址 / coverUrl) 改成
+ * [nativeStoredLocalRef] 的存储引用。
  *
- * iOS 的数据容器 `.../Application/<UUID>/Documents` 每次覆盖安装换 UUID, 老版本按绝对路径落库的
- * 本地书升级后一律打不开 (「没有访问权限」); 鸿蒙 `filesDir` 同理。迁移后地址与容器无关。
+ * iOS 的数据容器 `.../Containers/Data/Application/<UUID>` 每次覆盖安装换 UUID, 老版本按绝对路径
+ * 落库的本地书升级后一律打不开 (「没有访问权限」), 封面也随之失效。
  *
- * # 只改能证明是沙盒副本的行
- * 判据三条同时成立: 存储引用的文件名 == [Book.originName]、其父目录名为 `books`、
- * 且 `{filesDir}/books/{originName}` 确实存在。用户选定的外部目录里的书不满足第三条,
- * 保持绝对地址不动 —— 外部路径不随应用更新移动, 改成相对反而会错。
+ * # 哪些行会改
+ * 绝对路径引用 (`file:` 或 `/` 开头) 能对应到当前容器内的文件时才改: 本就在当前存储根下的直接归一;
+ * 指向旧容器 (`/Containers/Data/Application/<UUID>/…`) 的, 把余下的相对部分接到当前存储根上,
+ * 且该文件确实存在。用户选定的外部目录不在容器内, 保持绝对地址不动 —— 外部路径不随应用更新移动。
  *
  * # 不需要版本号与开关
- * 没有表结构变化, 所以不是 Room Migration; 判据本身幂等 (改完的行不再以 `file:` 开头),
- * 没有可迁移的行时只是一次带索引的空查询, 每次启动跑一遍即可, 也能顺带修好由旧版本写入的新行。
+ * 没有表结构变化, 所以不是 Room Migration; 判据本身幂等 (改完的引用不再是绝对路径), 每次启动跑一遍,
+ * 没有待迁移数据时只是一次查询加几次字符串判断 (外部目录的书每次都会被取出, 判定后跳过)。
  *
- * # 为什么不是 update
- * `bookUrl` 是 `books` 主键, 不能原地改; 换行时章节也得跟着搬, 细节见 [rebindBookRef]。
+ * # 为什么同步跑
+ * 迁移按启动时的整行快照换行; 若与书架加载/阅读并发, 期间写入的进度会被快照覆盖, 读到旧地址的界面
+ * 也会打开失败。所以在启动注册链里跑完再放行界面。
  */
-/** 启动链调用一次 (非 suspend 入口): 在 IO 上跑 [migrateNativeLocalBookRefs], 失败不影响启动。 */
-fun launchNativeLocalBookRefMigration() {
-    migrationScope.launch { migrateNativeLocalBookRefs() }
-}
-
-private val migrationScope = CoroutineScope(SupervisorJob() + IoDispatcher)
-
-/** 见 [launchNativeLocalBookRefMigration]; 直接调用供测试与宿主自行编排启动顺序时用。 */
-suspend fun migrateNativeLocalBookRefs() {
-    val bookDao = AppDbProviders.get().bookDao
-    val candidates = runCatching { bookDao.localBooksWithPathRef() }.getOrNull() ?: return
-    if (candidates.isEmpty()) return
-    val booksDir = File(AppFilesDirs.get().filesDir, "books")
-    for (book in candidates) {
-        val newRef = sandboxRelativeRef(book, booksDir) ?: continue
-        if (newRef == book.bookUrl) continue
-        // 新地址已被另一行占着 (旧版遗留的重复导入): 插入是 REPLACE, 会连带级联删掉那行的章节,
-        // 宁可把这条旧行留着不动, 交给用户自己删
-        if (bookDao.has(newRef)) continue
-        runCatching { rebindBookRef(book, newRef) }
+fun runNativeLocalBookRefMigration() {
+    runBlocking(IoDispatcher) {
+        try {
+            migrateNativeLocalBookRefs()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLog.put("本地书地址迁移失败\n${e.message}", e)
+        }
     }
 }
 
-/**
- * 该书在沙盒 `books/` 下的相对引用; 不是沙盒副本 (或副本已不在) 时返回 null。
- */
-private fun sandboxRelativeRef(book: Book, booksDir: File): String? {
-    val originName = book.originName
-    if (originName.isEmpty()) return null
-    val storedPath = nativeResolveStoredRef(book.bookUrl) ?: return null
-    val stored = File(storedPath)
-    if (stored.name != originName) return null
-    if (File(stored.parent ?: return null).name != "books") return null
-    val sandboxCopy = File(booksDir, originName)
-    if (!sandboxCopy.exists()) return null
-    return nativeStoredLocalRef(sandboxCopy.absolutePath)
+/** 见 [runNativeLocalBookRefMigration]。单本失败只记日志, 不影响其余书。 */
+suspend fun migrateNativeLocalBookRefs() {
+    for (book in AppDbProviders.get().bookDao.booksWithAbsoluteLocalRefs()) {
+        try {
+            migrateBook(book)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLog.put("本地书地址迁移失败: ${book.name}\n${e.message}", e)
+        }
+    }
 }
 
-/**
- * 换地址: 章节先取出来, 旧行连同其章节一起让位, 再把章节按新地址写回 —— 同一事务。
- *
- * `books` 上有 `UNIQUE(name, author)`: 新旧两行是同一本书, 名字作者相同, 所以 `@Insert(REPLACE)`
- * 会先删掉旧行来解冲突, `chapters.bookUrl` 外键 `ON DELETE CASCADE` 随即把旧章节一并删掉 ——
- * 原地 `update chapters set bookUrl` 来不及执行。所以章节必须先读进内存, 换完地址再写回。
- *
- * [Book.origin] 对本地书与 bookUrl 同值 (见 `FileBookLocalImportShared.importLocalFile`), 一并换;
- * 被书源地址占用时 (非本地书走到这里) 不动。封面文件名由 `md5(bookUrl)` 派生, 地址变了名字也变,
- * 所以存在旧封面就改名过去, 并把 [Book.coverUrl] 一并归一成相对引用。
- */
-private suspend fun rebindBookRef(book: Book, newRef: String) {
+private suspend fun migrateBook(book: Book) {
+    val db = AppDbProviders.get()
     val oldRef = book.bookUrl
-    val newCoverUrl = migrateCover(book, newRef)
+    val newRef = migratedFileRef(oldRef) ?: oldRef
+    // 现有封面文件 (当前容器内的实际位置): 绝对路径的按容器换算, 已是派生引用的随地址改名
+    val oldCoverFile = book.coverUrl?.let { cover ->
+        containerFilePath(cover)
+            ?: resolveStoredLocalPath(cover).takeIf { newRef != oldRef && cover == coverRefOf(oldRef) }
+    }
+    if (newRef == oldRef && oldCoverFile == null) return
+    // 新地址已被另一行占着 (旧版遗留的重复导入): 换行会经 REPLACE 连带删掉那行的章节, 留给用户自己删
+    if (newRef != oldRef && db.bookDao.has(newRef)) return
+    val newCoverRef = if (oldCoverFile != null) coverRefOf(newRef) else book.coverUrl
     val newBook = book.copy(
         bookUrl = newRef,
+        // 本地书 origin 与 bookUrl 同值 (见 FileBookLocalImportShared.importLocalFile); 被书源地址占用时不动
         origin = if (book.origin == oldRef) newRef else book.origin,
-        coverUrl = newCoverUrl,
+        coverUrl = newCoverRef,
     )
-    val db = AppDbProviders.get()
-    val chapters = db.bookChapterDao.getChapterList(oldRef)
-    db.runInTransactionSuspending {
-        // 删旧行 + 插新行 (旧行的章节随级联一并清掉, 已在 chapters 里备着)
-        db.bookDao.replace(book, newBook)
-        if (chapters.isNotEmpty()) {
-            db.bookChapterDao.insert(
-                *chapters.map { it.copy(bookUrl = newRef) }.toTypedArray()
-            )
+    if (newRef == oldRef) {
+        db.bookDao.update(newBook)
+    } else {
+        // `books` 上有 UNIQUE(name, author), 新旧两行同名同作者: 插入新行会经 REPLACE 先删旧行,
+        // `chapters.bookUrl` 外键 ON DELETE CASCADE 随即删掉旧章节。所以章节先读进内存, 换行后写回;
+        // 目录书/音视频书的章节地址本身也是文件引用, 一并换算
+        val chapters = db.bookChapterDao.getChapterList(oldRef)
+        db.runInTransactionSuspending {
+            db.bookDao.replace(book, newBook)
+            if (chapters.isNotEmpty()) {
+                db.bookChapterDao.insert(
+                    *chapters.map {
+                        it.copy(bookUrl = newRef, url = migratedFileRef(it.url) ?: it.url)
+                    }.toTypedArray()
+                )
+            }
+        }
+    }
+    // 封面文件名由 md5(bookUrl) 派生: 库已提交后再改名。改名失败只是封面缺失 (打开书时会重新提取),
+    // 不会出现库里指着旧名、文件却已挪走的错位
+    if (oldCoverFile != null && newCoverRef != null) {
+        val target = resolveStoredLocalPath(newCoverRef)
+        if (target != oldCoverFile && File(oldCoverFile).exists()) {
+            File(target).parentFile?.mkdirs()
+            File(oldCoverFile).renameTo(File(target))
         }
     }
 }
 
-/**
- * 旧封面文件改名到新地址派生的文件名, 返回归一后的 [Book.coverUrl];
- * 没有封面或封面不在沙盒内时原样返回。
- */
-private fun migrateCover(book: Book, newRef: String): String? {
-    val coverUrl = book.coverUrl
-    if (coverUrl.isNullOrEmpty()) return coverUrl
-    val oldPath = nativeResolveStoredRef(coverUrl) ?: return coverUrl
-    val oldFile = File(oldPath)
-    if (!oldFile.exists()) return coverUrl
-    val newPath = runCatching { FileBookProviders.get().getCoverPath(newRef) }.getOrNull()
-        ?: return nativeStoredLocalRef(oldPath)
-    if (newPath != oldPath) {
-        // 改名失败 (权限/同名占用) 时照旧指向老文件, 只把引用归一成相对
-        if (!runCatching { oldFile.renameTo(File(newPath)) }.getOrDefault(false)) {
-            return nativeStoredLocalRef(oldPath)
-        }
-    }
-    return nativeStoredLocalRef(newPath)
+private fun coverRefOf(bookUrl: String): String = FileBookProviders.get().getCoverPath(bookUrl)
+
+/** 绝对路径引用 → 新的存储引用; 不在容器内 (外部目录) 或文件已不在时 null。 */
+private fun migratedFileRef(ref: String): String? {
+    val path = containerFilePath(ref) ?: return null
+    if (!File(path).exists()) return null
+    return nativeStoredLocalRef(path).takeUnless { it.startsWith("file:") }
 }
+
+/**
+ * 绝对路径引用 → 当前容器内对应的路径: 本就在当前存储根下的原样返回; 指向旧容器的把余下部分
+ * 接到当前存储根上; 其余 (外部目录、非绝对路径引用) 返回 null。
+ */
+private fun containerFilePath(ref: String): String? {
+    if (!ref.startsWith("file:") && !ref.startsWith('/')) return null
+    val path = nativeResolveStoredRef(ref) ?: return null
+    if (!nativeStoredLocalRef(path).startsWith("file:")) return path
+    val container = LEGACY_CONTAINER.find(path) ?: return null
+    return storedRefRoot() + "/" + path.substring(container.range.last + 1)
+}
+
+/** iOS 数据容器根: `/Containers/Data/Application/<UUID>/` (模拟器与真机同形)。 */
+private val LEGACY_CONTAINER = Regex("/Containers/Data/Application/[0-9A-Fa-f-]{36}/")

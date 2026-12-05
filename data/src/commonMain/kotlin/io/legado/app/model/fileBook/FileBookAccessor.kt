@@ -272,6 +272,14 @@ interface FileBookAccessor {
     fun openLocalFileRef(ref: String): InputStream? = null
 
     /**
+     * 本地媒体书的章节地址 (落库存储引用) → 播放器可直接装载的地址。
+     *
+     * 默认恒等 (Android 的 content:// / 路径本身可播); iOS/鸿蒙的存储引用可能是容器内相对引用,
+     * 由实现转成 `file://` 绝对地址。非本地引用 (网络/WebDav) 原样返回。
+     */
+    fun playableLocalRef(ref: String): String = ref
+
+    /**
      * 同目录同名侧车文件 (如音频的 `.lrc`) 的引用。
      *
      * @param mediaRef 章节媒体文件引用 (形态同 [DirEntry.ref])

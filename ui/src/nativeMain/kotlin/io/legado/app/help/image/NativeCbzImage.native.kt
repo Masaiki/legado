@@ -1,6 +1,7 @@
 package io.legado.app.help.image
 
 import io.legado.app.help.archive.ArchiveProviders
+import io.legado.app.help.file.nativeResolveStoredRef
 import io.legado.app.utils.File
 
 /**
@@ -23,12 +24,12 @@ internal fun loadCbzEntryBytes(url: String, bookUrl: String?): ByteArray? {
     // 自含形式判定: # 前缀存在且指向真实文件才成立, 否则整段按条目名处理 (条目名含 # 不误判)
     val hashIdx = raw.lastIndexOf('#')
     if (hashIdx > 0) {
-        val selfPath = stripFileScheme(raw.substring(0, hashIdx))
+        val selfPath = localPathOf(raw.substring(0, hashIdx))
         if (File(selfPath).exists()) {
             return readCbzEntry(selfPath, raw.substring(hashIdx + 1))
         }
     }
-    val archivePath = bookUrl?.let(::stripFileScheme) ?: return null
+    val archivePath = bookUrl?.let(::localPathOf) ?: return null
     return readCbzEntry(archivePath, raw)
 }
 
@@ -42,10 +43,5 @@ private fun readCbzEntry(archivePath: String, entry: String): ByteArray? {
     }.getOrNull()
 }
 
-/** 剥离 file:// scheme 为本地路径 (与 NativeFileBookAccessor.resolveLocalFile 规则一致)。 */
-private fun stripFileScheme(pathOrUrl: String): String {
-    if (!pathOrUrl.startsWith("file:")) return pathOrUrl
-    val afterScheme = pathOrUrl.substringAfter("file://")
-    val slashIdx = afterScheme.indexOf('/')
-    return if (slashIdx > 0) afterScheme.substring(slashIdx) else afterScheme
-}
+/** 存储引用 / file:// 地址 → 本地路径 (与 NativeFileBookAccessor.resolveLocalFile 同一规则)。 */
+private fun localPathOf(pathOrUrl: String): String = nativeResolveStoredRef(pathOrUrl) ?: pathOrUrl

@@ -125,7 +125,8 @@ object OhosPdfRenderPort : PdfRenderPort {
     }
 
     override fun coverFilePath(book: Book): String? =
-        book.coverUrl?.takeIf { it.isNotEmpty() }
+        // 封面存储引用 (getCoverPath: oldCovers/md516(bookUrl).jpg) 补全为封面目录下的文件路径
+        book.coverUrl?.takeIf { it.isNotEmpty() }?.let(::resolveStoredLocalPath)
 
     /**
      * bookUrl → 可读 POSIX 路径: 定位复用 nativeMain [NativeFileBookAccessor.localFilePathOf]

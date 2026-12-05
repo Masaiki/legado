@@ -26,6 +26,7 @@ import io.legado.app.model.audio.AudioPlayManager.Companion.NO_SEEK
 import io.legado.app.model.chapter.ChapterLoadingGuard
 import io.legado.app.model.chapter.ChapterTocUpdater
 import io.legado.app.model.chapter.updateResourceUrl
+import io.legado.app.model.fileBook.FileBookProviders
 import io.legado.app.model.webBook.WebBook.getContentAwait
 import io.legado.app.utils.postEvent
 import kotlinx.coroutines.CoroutineScope
@@ -724,7 +725,8 @@ class AudioPlayManager(
                     return PlayContent(urlWithHeaders, fromCache = false)
                 }
             }
-            return PlayContent(url, fromCache = false)
+            // 章址是落库存储引用 (iOS/鸿蒙可能是容器内相对引用), 交播放器前转成可装载地址
+            return PlayContent(FileBookProviders.get().playableLocalRef(url), fromCache = false)
         }
         val content = chapter.resourceUrl
             ?: getContentAwait(requireNotNull(bookSource), book, chapter, needSave = false)

@@ -25,6 +25,7 @@ import io.legado.app.model.fileBook.BitmapProviders
 import io.legado.app.model.fileBook.FileBook
 import io.legado.app.model.fileBook.FileBookProviders
 import io.legado.app.model.fileBook.RemoteDirMetadata
+import io.legado.app.model.fileBook.resolveStoredLocalPath
 import io.legado.app.model.webBook.WebBook
 import io.legado.app.ui.root.ImportStageOwner
 import io.legado.app.ui.root.PlatformCapabilityProviders
@@ -303,7 +304,7 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
                     val coverPath = FileBookProviders.get().getCoverPath(book.bookUrl)
                     val written = runCatching {
                         BitmapProviders.get().decodeStreamAndCompressToJpeg(
-                            bytes.toInputStream(), File(coverPath), 90,
+                            bytes.toInputStream(), File(resolveStoredLocalPath(coverPath)), 90,
                         )
                     }.onFailure {
                         AppLog.put("写入目录书封面失败\n${it.message}", it)

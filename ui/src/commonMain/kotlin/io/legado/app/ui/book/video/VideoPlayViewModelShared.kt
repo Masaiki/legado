@@ -30,6 +30,7 @@ import io.legado.app.model.chapter.ChapterProgressSnapshot
 import io.legado.app.model.chapter.ChapterProgressSnapshotTicket
 import io.legado.app.model.chapter.ChapterProgressWriteGate
 import io.legado.app.model.chapter.ChapterProgressStore
+import io.legado.app.model.fileBook.FileBookProviders
 import io.legado.app.model.chapter.ChapterPositionAt
 import io.legado.app.model.chapter.SelectionCommitResult
 import io.legado.app.model.chapter.ChapterTocUpdater
@@ -997,7 +998,8 @@ class VideoPlayViewModelShared(
                     val nextChapterUrl = chapters.nextPlayable(chapterIndex + 1, +1)?.url
                     val content = runCatching {
                         if (book.isLocal) {
-                            chapter.url
+                            // 章址是落库存储引用 (iOS/鸿蒙可能是容器内相对引用), 交播放器前转成可装载地址
+                            FileBookProviders.get().playableLocalRef(chapter.url)
                         } else if (source != null) {
                             // 复用已解析的直链 (原版 VideoViewModel.initChapter 同款口径):
                             // 上次播放与 [preloader] 都把结果写在 resourceUrl 上, 命中就不再跑一遍书源规则

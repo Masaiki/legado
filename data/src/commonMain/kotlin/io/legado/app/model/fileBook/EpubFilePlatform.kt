@@ -69,6 +69,8 @@ expect fun compressBitmap(bitmap: Any?, format: String, quality: Int, destPath: 
  * - Android: 恒存绝对路径, 原样返回
  * - 桌面 JVM: 相对引用对准数据根 (`oldCovers/x` → `{数据根}/covers/x`),
  *   `file:` URI / 绝对路径 (旧数据) 原样
+ * - iOS/鸿蒙: `oldCovers/x` → 封面目录, 其余相对引用对准存储根 (iOS 为数据容器根),
+ *   `file:` URI 剥 scheme, 绝对路径 (旧数据) 原样
  *
  * @param path 落库存储引用或绝对路径
  * @return 可直接构造 [java.io.File] (jvm) / [java.io.File] 等价物的本地路径

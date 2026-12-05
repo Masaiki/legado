@@ -4,6 +4,7 @@ import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
 import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.IoDispatcher
+import io.legado.app.help.file.nativeStoredLocalRef
 import io.legado.app.help.toast.Toasters
 import io.legado.app.help.topMostViewController
 import io.legado.app.utils.File
@@ -376,7 +377,7 @@ object IosShareInbox {
         for (file in files) {
             if (file.absolutePath in stagedInProcess) continue
             val referenced = try {
-                bookDao.getBook("file://${file.absolutePath}") != null
+                bookDao.getBook(nativeStoredLocalRef(file.absolutePath)) != null
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -131,7 +131,7 @@ class EpubFile(var book: Book) {
                     // 书籍保存位置/导入目录找回), 再 readBytes → EpubParser.parse
                     val path = FileBookOperationPath.current()
                         ?: LocalBookLocators.get().getReadableFileRef(book)
-                        ?: book.bookUrl.removePrefix("file://")
+                        ?: resolveStoredLocalPath(book.bookUrl)
                     val bytes = File(path).readBytes()
                     EpubParser.parse(bytes)
                 }
@@ -207,7 +207,8 @@ class EpubFile(var book: Book) {
                     // 封面路径统一走 FileBook 门面 (md5Encode16, 与 app/desktop 端一致)
                     book.coverUrl = FileBook.getCoverPath(book.bookUrl)
                 }
-                if (fastCheck && File(book.coverUrl!!).exists()) {
+                val coverPath = resolveStoredLocalPath(book.coverUrl!!)
+                if (fastCheck && File(coverPath).exists()) {
                     return
                 }
                 // 封面图片资源 → BitmapProviders 解码压缩为 JPEG 写入文件
@@ -217,10 +218,9 @@ class EpubFile(var book: Book) {
                         return
                     }
                     val input = bytes.toInputStream()
-                    val coverFile = File(book.coverUrl!!)
+                    val coverFile = File(coverPath)
                     coverFile.parentFile?.mkdirs()
-                    val outFile = File(book.coverUrl!!)
-                    BitmapProviders.get().decodeStreamAndCompressToJpeg(input, outFile, 90)
+                    BitmapProviders.get().decodeStreamAndCompressToJpeg(input, coverFile, 90)
                 } ?: AppLog.putDebug("Epub: 封面获取为空. path: ${book.bookUrl}")
             }
         } catch (e: Exception) {

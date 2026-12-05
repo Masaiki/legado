@@ -398,7 +398,7 @@ object NativeImportBook {
 
     /**
      * 沙盒副本路径的落库书籍地址 (= `importLocalFile` 写入的 storedRef: [nativeStoredLocalRef]
-     * 归一结果, 沙盒内为 `books/x.txt` 相对引用; 原生各访问器不覆写 normalizeBookRef, 经它不改变该字符串)。
+     * 归一结果, 沙盒内为 `Documents/books/x.txt` 存储根相对引用; 原生各访问器不覆写 normalizeBookRef, 经它不改变该字符串)。
      * 只对已存在的目标取: [File.absolutePath] 在文件不存在时回落原样路径, 与落库时的 realpath 形式不同。
      */
     private fun sandboxBookRef(dest: File): String =

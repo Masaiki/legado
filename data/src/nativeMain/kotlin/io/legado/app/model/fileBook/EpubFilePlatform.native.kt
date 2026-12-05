@@ -1,13 +1,13 @@
 package io.legado.app.model.fileBook
 
 import io.legado.app.data.entities.Book
+import io.legado.app.help.file.nativeResolveStoredRef
 
 /**
- * [resolveStoredLocalPath] 的 native (iOS/鸿蒙) actual 实现。
- *
- * native 平台落库引用恒为绝对路径/远程地址, 无相对引用格式, 原样返回。
+ * [resolveStoredLocalPath] 的 native (iOS/鸿蒙) actual 实现: 存储引用经 [nativeResolveStoredRef]
+ * 补全 (`oldCovers/x` → 封面目录, 其余相对引用 → 存储根); 非本地引用原样返回。
  */
-actual fun resolveStoredLocalPath(path: String): String = path
+actual fun resolveStoredLocalPath(path: String): String = nativeResolveStoredRef(path) ?: path
 
 /**
  * [EpubFilePlatform] 的 Native (iOS/ohos) actual 实现 (stub 降级)。

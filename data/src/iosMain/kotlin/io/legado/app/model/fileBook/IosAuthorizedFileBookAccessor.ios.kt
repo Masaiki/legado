@@ -13,6 +13,8 @@ import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.help.book.effectiveBookSaveDir
 import io.legado.app.help.book.requireBookSaveDir
+import io.legado.app.help.file.nativeResolveStoredRef
+import io.legado.app.help.file.nativeStoredLocalRef
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
 import io.legado.app.utils.File
@@ -204,7 +206,7 @@ class IosAuthorizedFileBookAccessor(
         val mediaName = File(mediaPath).name.substringBeforeLast('.')
         return IosSecurityScopedStorage.withAccess(parentPath, DirUsage.BookTree) { scopedParent ->
             val sibling = File(scopedParent, "$mediaName.$suffix")
-            sibling.takeIf { it.isFile }?.let { "file://" + it.path }
+            sibling.takeIf { it.isFile }?.let { nativeStoredLocalRef(it.path) }
         }
     }
 
@@ -265,7 +267,7 @@ class IosAuthorizedFileBookAccessor(
      */
     override fun deleteBook(book: Book, deleteOriginal: Boolean) {
         // 只有删原文件需要授权 (封面/章节缓存都在沙盒内)
-        if (!deleteOriginal || !book.bookUrl.startsWith("file:")) {
+        if (!deleteOriginal || nativeResolveStoredRef(book.bookUrl) == null) {
             delegate.deleteBook(book, deleteOriginal)
             return
         }
@@ -326,7 +328,7 @@ class IosAuthorizedFileBookAccessor(
         // 流在协调写入内分块写盘; 关闭归本入口 (保存入口的原契约: 返回/抛出前关闭输入)
         return try {
             parent?.ensureActive()
-            "file://" + writeSaveFile(fileName, inputStream, parent)
+            nativeStoredLocalRef(writeSaveFile(fileName, inputStream, parent))
         } finally {
             inputStream.close()
         }
@@ -351,7 +353,7 @@ class IosAuthorizedFileBookAccessor(
             coroutineContext = currentCoroutineContext(),
         ).getByteArrayAwait()
         parent?.ensureActive()
-        return "file://" + writeSaveFile(fileName, bytes.toInputStream(), parent)
+        return nativeStoredLocalRef(writeSaveFile(fileName, bytes.toInputStream(), parent))
     }
 
     override suspend fun saveBookFileFromWebDav(webDav: WebDav, fileName: String): String {
@@ -392,7 +394,7 @@ class IosAuthorizedFileBookAccessor(
                     path
                 }
             }
-            "file://$landed"
+            nativeStoredLocalRef(landed)
         } finally {
             // 临时件在授权目录内: 清理也持同一目录租约, 且不吞删除失败
             val cleanupLease = IosSecurityScopedStorage.acquireLease(dir, DirUsage.BookTree)
@@ -481,7 +483,7 @@ class IosAuthorizedFileBookAccessor(
      * 租约/授权挂在本次读取真正会打开的那个路径上。
      */
     private fun localPath(book: Book): String? {
-        if (!book.bookUrl.startsWith("file:")) return null
+        if (nativeResolveStoredRef(book.bookUrl) == null) return null
         return delegate.localFilePathOf(book)
     }
 }

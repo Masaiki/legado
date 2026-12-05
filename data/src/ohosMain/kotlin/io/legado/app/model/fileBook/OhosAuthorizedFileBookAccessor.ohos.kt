@@ -8,6 +8,7 @@ import io.legado.app.help.book.LocalBookLocators
 import io.legado.app.help.book.effectiveBookSaveDir
 import io.legado.app.help.book.requireBookSaveDir
 import io.legado.app.help.file.OhosDirAuthorizations
+import io.legado.app.help.file.nativeResolveStoredRef
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.napi.OhosNativeBridge
 import io.legado.app.utils.KS_JSON
@@ -167,7 +168,7 @@ class OhosAuthorizedFileBookAccessor(
 
     override fun deleteBook(book: Book, deleteOriginal: Boolean) {
         // 只有删原文件需要授权 (封面/章节缓存都在沙盒内)
-        if (!deleteOriginal || !book.bookUrl.startsWith("file:")) {
+        if (!deleteOriginal || nativeResolveStoredRef(book.bookUrl) == null) {
             delegate.deleteBook(book, deleteOriginal)
             return
         }
@@ -245,7 +246,7 @@ class OhosAuthorizedFileBookAccessor(
      * 书籍保存位置/导入目录找回, 授权挂在本次读取真正会打开的那个路径上 (与打开方同一口径)。
      */
     private fun localPath(book: Book): String? {
-        if (!book.bookUrl.startsWith("file:")) return null
+        if (nativeResolveStoredRef(book.bookUrl) == null) return null
         return delegate.localFilePathOf(book)
     }
 }
@@ -263,7 +264,7 @@ class OhosZipFileWrapperFactory : ZipFileWrapperFactory {
         val url = book.bookUrl
         if (!url.startsWith("http") && !url.startsWith(BookType.webDavTag)) {
             val path = LocalBookLocators.get().getReadableFileRef(book)
-                ?: url.removePrefix("file://")
+                ?: resolveStoredLocalPath(url)
             if (!OhosTransientFileAccess.covers(path)) {
                 OhosDirAuthorizations.ensureActivatedFor(path, DirUsage.BookTree)
             }

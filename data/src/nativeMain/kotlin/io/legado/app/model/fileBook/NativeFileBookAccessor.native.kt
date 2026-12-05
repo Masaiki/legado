@@ -19,7 +19,8 @@ import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.isPdf
 import io.legado.app.help.book.requireBookSaveDir
 import io.legado.app.help.config.PreferenceProviders
-import io.legado.app.help.file.AppFilesDirs
+import io.legado.app.help.config.OLD_COVERS_REF_SEGMENT
+import io.legado.app.help.file.nativeResolveStoredRef
 import io.legado.app.help.file.nativeStoredLocalRef
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
@@ -53,9 +54,6 @@ import okio.Path.Companion.toPath
  */
 class NativeFileBookAccessor : FileBookAccessor {
 
-    /** 封面缓存目录: `{filesDir}/covers` (对齐 app 端 `externalFiles/covers`)。 */
-    private val coversDir: String get() = AppFilesDirs.get().filesDir + "/covers"
-
     /**
      * 有效书籍保存目录 (用户在"其它设置 → 书籍保存位置"选定)。
      * 未设置时 [requireBookSaveDir] 抛原版同款异常, 由调用链既有的"去设置目录"出口
@@ -63,14 +61,16 @@ class NativeFileBookAccessor : FileBookAccessor {
      */
     private fun bookSaveDir(): String = requireBookSaveDir()
 
-    override fun getCoverPath(bookUrl: String): String {
-        // 与 app 端 FileBookAccessorImpl.getCoverPath 一致: md516(bookUrl).jpg
-        return "$coversDir/${MD5Utils.md5Encode16(bookUrl)}.jpg"
-    }
+    /**
+     * 封面存储引用 `oldCovers/md516(bookUrl).jpg` (与桌面端同一命名空间, 物理落 `{filesDir}/covers`):
+     * 存相对引用而非绝对路径, 容器搬家后仍有效; 读写文件前经 [resolveStoredLocalPath] 补全。
+     */
+    override fun getCoverPath(bookUrl: String): String =
+        "$OLD_COVERS_REF_SEGMENT/${MD5Utils.md5Encode16(bookUrl)}.jpg"
 
     /** 保存文件名 → 确定性落点引用 (写前判重; 保存目录未设置时返回 null)。 */
     override fun bookFileRef(fileName: String): String? = runCatching {
-        "file://" + File(bookSaveDir() + "/" + fileName).absolutePath
+        nativeStoredLocalRef(bookSaveDir() + "/" + fileName)
     }.getOrNull()
 
     override fun getHandler(book: Book): BaseFileBook {
@@ -92,8 +92,9 @@ class NativeFileBookAccessor : FileBookAccessor {
     /**
      * 目录书章节遍历: 列本地目录一级子项。
      *
-     * 目录引用可能是裸路径或 `file://` 引用 (子目录引用由本方法给出), 统一经 [resolveLocalFile]
-     * 解析; 子项引用统一为 `file://` + 绝对路径 (与章节地址同形态, 播放器可直接使用)。
+     * 目录引用可能是裸路径、`file://` 引用或存储引用 (子目录引用由本方法给出), 统一经
+     * [resolveLocalFile] 解析; 子项引用经 [nativeStoredLocalRef] 归一 (落库为章节地址;
+     * 交播放器前由 [playableLocalRef] 转成 `file://` 地址)。
      */
     override fun listDirChildren(dirRef: String): List<DirEntry>? {
         val dir = resolveLocalFile(dirRef)
@@ -102,7 +103,7 @@ class NativeFileBookAccessor : FileBookAccessor {
             DirEntry(
                 name = child.name,
                 isDir = child.isDirectory,
-                ref = "file://" + child.absolutePath,
+                ref = nativeStoredLocalRef(child.absolutePath),
                 size = if (child.isDirectory) 0L else child.length(),
                 lastModified = child.lastModified(),
             )
@@ -118,7 +119,7 @@ class NativeFileBookAccessor : FileBookAccessor {
             media.parentFile ?: return null,
             "${media.name.substringBeforeLast('.')}.$suffix",
         )
-        return sibling.takeIf { it.isFile }?.let { "file://" + it.absolutePath }
+        return sibling.takeIf { it.isFile }?.let { nativeStoredLocalRef(it.absolutePath) }
     }
 
     // 本端读文件不走网络: 没有可归属失败回退的远端下载/解包, [parent] 不收 (签名与接口一致)
@@ -247,7 +248,7 @@ class NativeFileBookAccessor : FileBookAccessor {
         // 尽力而为即可; 源文件删不掉则抛出原因, 由上层如实提示 (见 [deleteSourceFile])。
         runCatching {
             BookStorageProviders.get().clearCache(book)
-            book.coverUrl?.takeIf { it.isNotBlank() }?.let { File(it).delete() }
+            book.coverUrl?.takeIf { it.isNotBlank() }?.let { File(resolveStoredLocalPath(it)).delete() }
         }
         if (!deleteOriginal) return
         deleteSourceFile(book)
@@ -338,7 +339,7 @@ class NativeFileBookAccessor : FileBookAccessor {
         } finally {
             runCatching { temp.delete() }
         }
-        return "file://" + file.absolutePath
+        return nativeStoredLocalRef(file.absolutePath)
     }
 
     override fun saveBookFile(
@@ -373,7 +374,7 @@ class NativeFileBookAccessor : FileBookAccessor {
             parent?.ensureActive()
             // 分块写同目录临时件再原子改名: 失败按原异常类型抛出, 不伪装成别的失败类型
             copyToFileAtomically(file.path, inputStream, parent)
-            "file://" + file.absolutePath
+            nativeStoredLocalRef(file.absolutePath)
         } finally {
             inputStream.close()
         }
@@ -389,19 +390,13 @@ class NativeFileBookAccessor : FileBookAccessor {
 
     override fun getUrlSuffix(name: String): String = io.legado.app.utils.getUrlSuffix(name, null)
 
-    /** 解析 bookUrl 为 [File] (与 NativeLocalBookLocator.parseLocalPath 剥离规则一致);
+    /** 解析 bookUrl 为 [File] (委托 [nativeResolveStoredRef], 与 NativeLocalBookLocator 同一规则);
      *  internal 供同模块 iOS 授权装饰器取文件路径包租约。 */
-    internal fun resolveLocalFile(bookUrl: String): File {
-        val path = when {
-            bookUrl.startsWith("file:") -> {
-                val afterScheme = bookUrl.substringAfter("file://")
-                val slashIdx = afterScheme.indexOf('/')
-                if (slashIdx > 0) afterScheme.substring(slashIdx) else afterScheme
-            }
-            else -> bookUrl
-        }
-        return File(path)
-    }
+    internal fun resolveLocalFile(bookUrl: String): File = File(nativeResolveStoredRef(bookUrl) ?: bookUrl)
+
+    /** 存储引用 → 播放器可直接装载的 `file://` 地址; 非本地引用 (网络/WebDav) 原样。 */
+    override fun playableLocalRef(ref: String): String =
+        nativeResolveStoredRef(ref)?.let { "file://$it" } ?: ref
 
     /** 把 [ByteArray] 包装为 [RangedSource] (供 RemoteZipCore 就地解析内存 zip)。 */
     private fun bytesRangedSource(bytes: ByteArray) = RangedSource { offset, length, _, _ ->

@@ -162,12 +162,12 @@ class IosPdfRenderPort(initialScreenWidthPx: Int) : PdfRenderPort {
     }
 
     override fun coverFilePath(book: Book): String? =
-        // iOS 封面引用是沙盒内明文路径 (getCoverPath: coversDir/md516(bookUrl).jpg), 直接返回
-        book.coverUrl?.takeIf { it.isNotEmpty() }
+        // 封面存储引用 (getCoverPath: oldCovers/md516(bookUrl).jpg) 补全为封面目录下的文件路径
+        book.coverUrl?.takeIf { it.isNotEmpty() }?.let(::resolveStoredLocalPath)
 
-    /** bookUrl → 本地文件 (路径优先级与 accessor 同链: 协调旁路 → 定位器 → bookUrl 原始路径)。 */
+    /** bookUrl → 本地文件 (路径优先级与 accessor 同链: 协调旁路 → 定位器 → bookUrl 解析路径)。 */
     private fun resolvePdfPath(book: Book): String =
         FileBookOperationPath.current()
             ?: LocalBookLocators.get().getReadableFileRef(book)
-            ?: book.bookUrl.removePrefix("file://")
+            ?: resolveStoredLocalPath(book.bookUrl)
 }

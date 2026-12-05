@@ -256,7 +256,7 @@ object FileBookRemoteImportShared {
             val coverPath = FileBookProviders.get().getCoverPath(dirRef)
             val written = runCatching {
                 BitmapProviders.get().decodeStreamAndCompressToJpeg(
-                    bytes.toInputStream(), File(coverPath), 90,
+                    bytes.toInputStream(), File(resolveStoredLocalPath(coverPath)), 90,
                 )
             }.onFailure { AppLog.put("写入目录书封面失败\n${it.message}", it) }
                 .getOrDefault(false)

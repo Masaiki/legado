@@ -22,6 +22,7 @@ import io.legado.app.utils.inputStream
  * - bookUrl 形如 `file:///var/mobile/.../book.txt` (iOS) 或 `file:///data/storage/.../book.txt` (鸿蒙)
  *   → 取 URL path 部分 (POSIX 路径)
  * - bookUrl 形如 `/var/mobile/.../book.txt` 或 `/data/storage/.../book.txt` → 直接当本地路径
+ * - 存储根下相对引用 (如 `Documents/books/x.txt`) → 接到存储根上 (见 [nativeResolveStoredRef])
  * - 网络书源 (`http(s)://...`) → 返回 null
  *
  * # 缓存
@@ -129,7 +130,7 @@ open class NativeLocalBookLocator : LocalBookLocator {
     /**
      * 解析 bookUrl 为本地文件路径 (委托 [nativeResolveStoredRef], 缓存的是解析后的绝对路径)。
      *
-     * - `books/x.txt` (应用文件目录下相对引用, 导入新格式) → `{filesDir}/books/x.txt`
+     * - `Documents/books/x.txt` (存储根下相对引用, iOS 存储根即数据容器根) → `{存储根}/Documents/books/x.txt`
      * - `file:///var/mobile/.../book.txt` (iOS) 或 `file:///data/storage/.../book.txt` (鸿蒙)
      *   → 剥离 file:// scheme 后的路径 (外部目录文件, 以及尚未迁移的旧数据)
      * - `/var/mobile/.../book.txt` 或 `/data/storage/.../book.txt` → 直接当本地路径 (旧数据)

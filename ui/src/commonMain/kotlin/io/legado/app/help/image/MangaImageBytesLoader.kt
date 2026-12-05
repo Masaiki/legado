@@ -1,5 +1,6 @@
 package io.legado.app.help.image
 
+import io.legado.app.constant.BookType
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookSource
@@ -8,8 +9,6 @@ import io.legado.app.help.book.BookImageDownloadShared
 import io.legado.app.help.book.BookImageStorageProviders
 import io.legado.app.help.book.isLocal
 import io.legado.app.model.fileBook.FileBook
-import io.legado.app.utils.isContentScheme
-import io.legado.app.utils.isFilePath
 import io.legado.app.utils.readAllAndClose
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.withContext
@@ -42,10 +41,10 @@ object MangaImageBytesLoader {
             val embedded = runCatching {
                 FileBook.getImage(book, imageUrl)?.readAllAndClose()
             }.getOrNull()
-            // 书文件在本地(uri/路径): 只可能从书里取图; 远程书(webDav epub 等)取不到则回落网络
-            if (bookUrl.startsWith("file://", true) || bookUrl.isContentScheme() ||
-                bookUrl.isFilePath()
-            ) {
+            // 书文件在本地 (uri/路径/存储引用): 只可能从书里取图; 远程书 (webDav epub 等) 取不到则回落网络。
+            // 按"不是远程"判定: iOS/鸿蒙/桌面的容器内相对引用 (如 `Documents/books/x.epub`) 也是本地书
+            val isRemoteFile = bookUrl.startsWith(BookType.webDavTag) || bookUrl.startsWith("http", true)
+            if (!isRemoteFile) {
                 return embedded ?: throw ImageLoadException("本地书图片不存在: $imageUrl")
             }
             if (embedded != null) {

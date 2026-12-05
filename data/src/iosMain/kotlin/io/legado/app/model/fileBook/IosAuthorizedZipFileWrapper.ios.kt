@@ -95,7 +95,7 @@ class IosZipFileWrapperFactory : ZipFileWrapperFactory {
         // 本次协调给出的操作地址优先 (Book 身份/缓存键不变); 只有无旁路时才回旧定位
         val path = FileBookOperationPath.current()
             ?: LocalBookLocators.get().getReadableFileRef(book)
-            ?: url.removePrefix("file://")
+            ?: resolveStoredLocalPath(url)
         val lower = path.lowercase()
         if (!lower.endsWith(".cbz") && !lower.endsWith(".zip")) return null
         val exists = runCatching {

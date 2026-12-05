@@ -28,6 +28,7 @@ import io.legado.app.help.file.AppFilesDirs
 import io.legado.app.help.file.OhosDirAuthorizations
 import io.legado.app.help.file.OhosFilePickerException
 import io.legado.app.help.file.copyDocumentTo
+import io.legado.app.help.file.nativeResolveStoredRef
 import io.legado.app.help.file.releasePickedDir
 import io.legado.app.help.media.OhosMediaNotificationController
 import io.legado.app.help.copyToClipboard as copyTextToClipboard
@@ -304,11 +305,11 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
 
     // ===== 书籍详情页 =====
 
-    // 本地书文件字节数 (bookUrl 形如 file:///path, 鸿蒙沙盒为 POSIX 路径, 去 scheme 即可);
+    // 本地书文件字节数 (bookUrl 是存储引用: 外部为 file:///path, 沙盒内为相对引用, 解析为 POSIX 路径);
     // bookUrl 可能指向用户授权目录内的原文件 (阅读重定位后不复制), 先激活授权再取属性;
     // 文件关联投递的文件只有临时读许可 ([OhosTransientFileAccess]), 直接读
     override suspend fun localBookFileSize(bookUrl: String): Long = withContext(IoDispatcher) {
-        val path = bookUrl.removePrefix("file://")
+        val path = nativeResolveStoredRef(bookUrl) ?: return@withContext 0L
         if (!OhosTransientFileAccess.covers(path)) {
             OhosDirAuthorizations.ensureActivatedFor(path, DirUsage.BookTree)
         }

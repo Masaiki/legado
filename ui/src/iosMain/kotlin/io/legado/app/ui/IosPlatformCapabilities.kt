@@ -22,6 +22,7 @@ import io.legado.app.help.book.bookshelfJson
 import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.file.pickDirectory as pickDirectoryDocument
+import io.legado.app.help.file.nativeResolveStoredRef
 import io.legado.app.help.openURL
 import io.legado.app.help.openURLIfPossible
 import io.legado.app.help.copyToClipboard as copyTextToClipboard
@@ -617,9 +618,9 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
     // ===== 书籍详情页 =====
 
     // 本地书文件字节数: 外部目录下的书籍文件走 security-scoped 授权读取属性
-    // (bookUrl 形如 file:///path; 沙盒内文件无需授权)
+    // (bookUrl 是存储引用: 外部为 file:///path, 容器内为相对引用; 沙盒内文件无需授权)
     override suspend fun localBookFileSize(bookUrl: String): Long = withContext(Dispatchers.IO) {
-        val path = bookUrl.toLocalFilePath()
+        val path = nativeResolveStoredRef(bookUrl) ?: return@withContext 0L
         runCatching { IosSecurityScopedStorage.withAccess(path, DirUsage.BookTree) { File(it).length() } }
             .getOrDefault(0L)
     }
