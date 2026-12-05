@@ -3,7 +3,6 @@ package io.legado.app.help.tts
 import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.HttpTTS
-import io.legado.app.help.tts.edge.BuiltInEdgeTts
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.toast.Toasters
 import io.legado.app.service.defaultTtsEngineConfig
@@ -186,12 +185,7 @@ class OneShotTts(
             override fun onBufferingUpdate(percent: Int) = Unit
         }
         runCatching {
-            val rate = if (BuiltInEdgeTts.matches(channel.config)) {
-                configuredTtsSpeechRate()
-            } else {
-                AppConfigProviders.get().ttsSpeechRate
-            }
-            player.setRequest(channel.config, text, rate)
+            player.setRequest(channel.config, text, AppConfigProviders.get().ttsSpeechRate)
             player.prepare()
         }.onFailure {
             AppLog.put("一次性朗读 url 求值失败", it)

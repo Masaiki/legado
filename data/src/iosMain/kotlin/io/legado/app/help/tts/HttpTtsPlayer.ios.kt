@@ -190,7 +190,8 @@ class IosHttpTtsPlayer : HttpTtsPlayer {
             val cacheDir = AppFilesDirs.get().cacheDir
             val useCache = BuiltInEdgeTts.matches(request.config)
             val file = if (useCache) {
-                val key = HttpTtsRequest.speakFileName(null, request.config.url, request.speechRate, request.text)
+                // 键用 Edge 实际合成的有效语速 (见 HttpTtsRequest.audioResponse), 不用请求里的偏好原值
+                val key = HttpTtsRequest.speakFileName(null, request.config.url, configuredTtsSpeechRate(), request.text)
                 File(cacheDir, "httpTTS/edge/$key.mp3")
             } else {
                 File(cacheDir, "httpTTS/ios-${Random.nextLong()}.mp3")

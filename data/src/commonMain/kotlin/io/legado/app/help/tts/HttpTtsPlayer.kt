@@ -5,7 +5,6 @@ import io.legado.app.constant.AppLog
 import io.legado.app.constant.AppPattern
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.HttpTTS
-import io.legado.app.help.tts.edge.BuiltInEdgeTts
 import io.legado.app.help.copyToFileAtomically
 import io.legado.app.help.coroutine.printStackTraceOnDebug
 import io.legado.app.help.writeBytesAtomically
@@ -286,10 +285,8 @@ class HttpTtsDownloadScheduler(
     ): InputStream? {
         while (true) {
             try {
-                // Android HTTP sources receive speakSpeed as the slider value plus five.
-                val requestRate = if (BuiltInEdgeTts.matches(httpTts)) speechRate - 5 else speechRate
                 val response = HttpTtsRequest.audioResponse(
-                    httpTts, speakText, requestRate, coroutineContext, analyzeUrlFactory,
+                    httpTts, speakText, speechRate, coroutineContext, analyzeUrlFactory,
                 )
                 response.body.byteStream().let { stream ->
                     downloadErrorBreaker.reset()

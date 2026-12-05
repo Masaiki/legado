@@ -53,8 +53,10 @@ object HttpTtsRequest {
         },
     ): KmpResponse {
         if (BuiltInEdgeTts.matches(config)) {
+            // 内置 Edge 不走书源的 speakSpeed 约定 (各调用链传入的 speechRate 口径不一:
+            // Android 为档位 + 5, 共享控制器为原始偏好值), 直接按合成时的有效语速档位
             context.ensureActive()
-            val bytes = BuiltInEdgeTts.synthesize(config, text, ttsSpeechRateScale(speechRate))
+            val bytes = BuiltInEdgeTts.synthesize(config, text, ttsSpeechRateScale(configuredTtsSpeechRate()))
             context.ensureActive()
             val mediaType = "audio/mpeg"
             return KmpResponseBuilder()
