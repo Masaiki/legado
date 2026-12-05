@@ -246,12 +246,8 @@ export function useReadAloud(options: UseReadAloudOptions) {
     return loaded
   })
 
-  function flushCurrentProgressBeaconOrFetch(flush: boolean): Promise<void> {
+  function flushCurrentProgress(flush: boolean): Promise<void> {
     if (!flush) return Promise.resolve()
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      store.flushBookProgressBeacon()
-      return Promise.resolve()
-    }
     return store.saveBookProgress()
   }
 
@@ -304,7 +300,7 @@ export function useReadAloud(options: UseReadAloudOptions) {
       clearSleepTimer()
       // Synchronously stop before autoNext loads the next chapter; keep real cursor & flush.
       controller.stop()
-      void flushCurrentProgressBeaconOrFetch(true).finally(() => {
+      void flushCurrentProgress(true).finally(() => {
         store.setProgressOwner('scroll')
       })
       return
@@ -315,7 +311,7 @@ export function useReadAloud(options: UseReadAloudOptions) {
       ev.reason === 'chapter_completed' ||
       ev.reason === 'seek'
     ) {
-      void flushCurrentProgressBeaconOrFetch(true)
+      void flushCurrentProgress(true)
     } else if (ev.reason === 'segment_completed') {
       throttledSaveProgress()
     }
@@ -344,7 +340,7 @@ export function useReadAloud(options: UseReadAloudOptions) {
 
   const unsubEnded = controller.on('ended', async () => {
     clearSleepTimer()
-    await flushCurrentProgressBeaconOrFetch(true)
+    await flushCurrentProgress(true)
     store.setProgressOwner('scroll')
   })
 
@@ -518,7 +514,7 @@ export function useReadAloud(options: UseReadAloudOptions) {
     if (isActive.value || store.progressOwner === 'readAloud') {
       controller.stop()
       // 保存在发起时已同步取走朗读的最终进度快照；先归还写入权，否则网络往返期间的目录跳转会被忽略
-      const saved = flushCurrentProgressBeaconOrFetch(flush)
+      const saved = flushCurrentProgress(flush)
       store.setProgressOwner('scroll')
       await saved
     }

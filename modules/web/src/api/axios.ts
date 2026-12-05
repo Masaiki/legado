@@ -109,10 +109,11 @@ class FetchWrapper {
     })
   }
 
-  post<T = unknown>(url: string, data?: unknown, config?: FetchConfig) {
+  post<T = unknown>(url: string, data?: unknown, config?: FetchConfig & Pick<RequestInit, 'keepalive'>) {
     return this._request<T>(url, {
       method: 'POST',
       body: JSON.stringify(data),
+      ...(config?.keepalive ? { keepalive: true } : {}),
       ...(config?.baseURL ? { baseURL: config.baseURL } : {}),
     })
   }

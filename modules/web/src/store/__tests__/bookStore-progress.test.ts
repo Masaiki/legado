@@ -19,7 +19,7 @@ function setup() {
 }
 
 function okResponse(progress: BookProgress) {
-  return { data: { isSuccess: true, data: { status: 'saved', progress, cloud: 'uploaded' } } }
+  return { data: { isSuccess: true, errorMsg: '', data: { status: 'saved', progress, cloud: 'uploaded' } } }
 }
 
 describe('bookStore 进度保存与 beacon', () => {
@@ -38,16 +38,65 @@ describe('bookStore 进度保存与 beacon', () => {
 
   afterEach(() => vi.restoreAllMocks())
 
-  it('后台连续 beacon 以上一条 beacon 为基准，避免第二条起被判为冲突', () => {
+  it('pagehide 连续兜底只使用最后确认的基准', () => {
     const store = setup()
     visibility = 'hidden'
     store.recordReadingProgress(0, 10)
     store.flushBookProgressBeacon()
     store.recordReadingProgress(0, 20)
     store.flushBookProgressBeacon()
-    expect(beacons).toHaveLength(2)
-    expect(beacons[0].baseDurChapterTime).toBe(100)
-    expect(beacons[1].baseDurChapterTime).toBe(beacons[0].durChapterTime)
+    expect(beacons.map(body => body.baseDurChapterTime)).toEqual([100, 100])
+  })
+
+  it('隐藏时串行保存，另一设备的进度冲突会阻止第二次写回', async () => {
+    const store = setup()
+    visibility = 'hidden'
+    const remote: BookProgress = {
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 5,
+      durChapterTitle: '第二章', durChapterTime: 150,
+    }
+    let reply!: (response: Response) => void
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise(resolve => { reply = resolve }))
+    store.recordReadingProgress(0, 10)
+    const first = store.saveBookProgress()
+    store.recordReadingProgress(0, 20)
+    const second = store.saveBookProgress()
+
+    expect(beacons).toHaveLength(0)
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+    const options = fetchSpy.mock.calls[0][1]
+    expect(options?.keepalive).toBe(true)
+    expect(JSON.parse(String(options?.body))).toMatchObject({ baseDurChapterTime: 100, durChapterPos: 10 })
+    reply(Response.json({ isSuccess: true, errorMsg: '', data: { status: 'conflict', progress: remote } }))
+    await Promise.all([first, second])
+
+    expect(store.progressConflict).toEqual(remote)
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])].base).toBe(100)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('隐藏时仅在保存获确认后用新的基准发送最新位置', async () => {
+    const store = setup()
+    visibility = 'hidden'
+    let reply!: (response: Response) => void
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockReturnValueOnce(new Promise(resolve => { reply = resolve }))
+      .mockImplementation(async (_url, options) => Response.json(okResponse(JSON.parse(String(options?.body))).data))
+    store.recordReadingProgress(0, 10)
+    const saved = store.saveBookProgress()
+    store.recordReadingProgress(0, 20)
+    void store.saveBookProgress()
+    expect(beacons).toHaveLength(0)
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+    const first = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))
+    expect(first.baseDurChapterTime).toBe(100)
+    reply(Response.json(okResponse(first).data))
+    await saved
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(String(fetchSpy.mock.calls[1][1]?.body))).toMatchObject({
+      baseDurChapterTime: first.durChapterTime, durChapterPos: 20,
+    })
+    expect(fetchSpy.mock.calls[1][1]?.keepalive).toBe(true)
   })
 
   it('回前台后服务端报告的较新进度是本页 beacon 时推进基准重试，不提示冲突', async () => {

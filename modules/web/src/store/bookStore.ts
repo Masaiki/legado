@@ -308,10 +308,6 @@ export const useBookStore = defineStore('book', {
       this.searchBooks = []
     },
     saveBookProgress(): Promise<void> {
-      if (document.visibilityState === 'hidden') {
-        this.flushBookProgressBeacon()
-        return Promise.resolve()
-      }
       const { bookUrl, name, author } = this.readingBook
       const key = progressKey(name, author)
       const queued = progressSaves.get(key)
@@ -319,21 +315,21 @@ export const useBookStore = defineStore('book', {
       const session = this.progressSessions[key]
       if (!session?.pending || session.conflict || session.failures >= 2) return Promise.resolve()
       const save = async () => {
-        while (session.pending && !session.conflict && session.failures < 2 &&
-               document.visibilityState !== 'hidden') {
+        let base = session.base
+        while (session.pending && !session.conflict && session.failures < 2) {
           const snapshot = session.pending
           try {
             const { data } = await API.saveBookProgress({
               ...snapshot,
-              baseDurChapterTime: session.base,
+              baseDurChapterTime: base,
               writeMode: 'auto',
-            })
+            }, document.visibilityState === 'hidden')
             if (!data.isSuccess) throw new Error(data.errorMsg)
             if (data.data && data.data.status === 'conflict') {
               const newer = data.data.progress
-              if (newer && session.beacons?.some(b => sameProgress(b, newer))) {
-                // 较新的一方是本页先前发出的 beacon（切后台时写入），不是别的设备：推进基准后重试
-                session.base = Math.max(session.base, newer.durChapterTime)
+              if (newer && newer.durChapterTime > base && session.beacons?.some(b => sameProgress(b, newer))) {
+                // 服务端已看到 pagehide 的兜底写入。只提高本轮重试的基准，等保存成功再更新会话。
+                base = newer.durChapterTime
                 continue
               }
               session.pending = undefined
@@ -341,7 +337,7 @@ export const useBookStore = defineStore('book', {
               return
             }
             const saved = data.data ? data.data.progress : snapshot
-            session.base = saved.durChapterTime
+            session.base = base = Math.max(base, session.base, saved.durChapterTime)
             if (this.readingBook.bookUrl === bookUrl) {
               sessionStorage.setItem('baseDurChapterTime', String(session.base))
             }
@@ -358,7 +354,6 @@ export const useBookStore = defineStore('book', {
       }
       const request = save().finally(() => {
         progressSaves.delete(key)
-        if (document.visibilityState === 'hidden') this.flushBookProgressBeacon()
       })
       progressSaves.set(key, request)
       return request
@@ -370,11 +365,9 @@ export const useBookStore = defineStore('book', {
       const snapshot = session?.pending
       if (!snapshot || session.conflict || session.failures >= 2 || progressSaves.has(key) ||
           session.beaconTime === snapshot.durChapterTime) return
-      // 连续 beacon（后台持续朗读）以上一条 beacon 为基准，否则第二条起都会被服务端判为与自己冲突
-      const lastBeacon = session.beacons?.[session.beacons.length - 1]
       if (API.saveBookProgressWithBeacon({
         ...snapshot,
-        baseDurChapterTime: Math.max(session.base, lastBeacon?.durChapterTime ?? 0),
+        baseDurChapterTime: session.base,
         writeMode: 'auto',
       })) {
         session.beaconTime = snapshot.durChapterTime

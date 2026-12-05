@@ -851,8 +851,7 @@ const onPageHide = () => {
 }
 // 切后台/锁屏只落盘进度、不停止朗读（浏览器允许时继续后台播放）；页面真正卸载才在 pagehide 停止
 const onVisibilityChange = () => {
-  if (document.visibilityState === 'hidden') store.flushBookProgressBeacon()
-  else void store.saveBookProgress()
+  void store.saveBookProgress()
 }
 
 const navigateToChapter = (index: number) => {

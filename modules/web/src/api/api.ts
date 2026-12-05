@@ -57,11 +57,11 @@ export type SaveBookProgressResult = {
   cloud: 'uploaded' | 'skipped' | 'failed' | 'disabled'
 }
 
-const saveBookProgress = (bookProgress: GuardedBookProgress) =>
-  ajax.post<LeagdoApiResponse<SaveBookProgressResult | ''>>('saveBookProgress', bookProgress)
+const saveBookProgress = (bookProgress: GuardedBookProgress, keepalive = false) =>
+  ajax.post<LeagdoApiResponse<SaveBookProgressResult | ''>>('saveBookProgress', bookProgress, { keepalive })
 
 // 不用 navigator.sendBeacon：iOS Safari 的 beacon 不带已缓存的 Basic Auth（测试网关实测全部 401）。
-// keepalive fetch 与普通请求走同一凭据路径，页面隐藏/卸载后仍会发出；与 beacon 一样不等待结果。
+// pagehide 的兜底走 keepalive fetch，保留同源凭据，不等待结果。
 const saveBookProgressWithBeacon = (bookProgress: GuardedBookProgress) => {
   void fetch(new URL('saveBookProgress', legado_http_entry_point), {
     method: 'POST',
