@@ -1,5 +1,6 @@
 package io.legado.desktop.config
 
+import io.legado.app.ui.book.read.page.provider.registerNativeBookOffsetMap
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.FileThemeConfigProvider
 import io.legado.app.help.config.PreferenceProviders
@@ -29,6 +30,7 @@ fun registerDesktopConfig(): ReadBookConfigShared {
     // 让 BackupShared 能全局访问 readBookConfig.configList / shareConfig / themeConfigList
     val readBookConfig = ReadBookConfigShared(PreferenceProviders.get())
     ReadBookConfigProviders.register(readBookConfig)
+    registerNativeBookOffsetMap()
     val themeConfig = FileThemeConfigProvider()
     ThemeConfigProviders.register(themeConfig)
 

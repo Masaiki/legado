@@ -730,14 +730,19 @@ object AppWebDavShared {
      * - JSON 解析失败 / 网络异常均返回 null (走 AppLog 记录, 不抛)
      */
     suspend fun getBookProgress(book: Book): BookProgress? {
-        val url = getProgressUrl(book.name, book.author)
+        if (!isOk) return null
         return runCatching {
-            val auth = authorization ?: return null
-            readProgress(WebDav(url, auth, dynamicAuth))
+            getBookProgressForWrite(book)
         }.onFailure {
             currentCoroutineContext().ensureActive()
             AppLog.put("WebDAV progress download failed\n${it.message}", it)
         }.getOrNull()
+    }
+
+    /** Only a missing remote file returns null. Guarded writers must distinguish read failures. */
+    suspend fun getBookProgressForWrite(book: Book): BookProgress? {
+        val auth = checkNotNull(authorization)
+        return readProgress(WebDav(getProgressUrl(book.name, book.author), auth, dynamicAuth))
     }
 
     private suspend fun readProgress(webDav: WebDav): BookProgress? {

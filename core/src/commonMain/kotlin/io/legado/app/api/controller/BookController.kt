@@ -7,6 +7,7 @@ import io.legado.app.constant.AppLog
 import io.legado.app.constant.BookType
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.BookSource
 import io.legado.app.exception.InvalidBooksDirException
@@ -40,6 +41,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlin.collections.getOrNull
 import kotlin.concurrent.Volatile
 import kotlin.text.getOrNull
@@ -86,6 +90,8 @@ object BookController {
         suspend fun syncAllShelfProgress()
         suspend fun fetchBookProgress(book: Book): BookProgress?
         fun currentTimeMillis(): Long
+        suspend fun fetchBookProgressForWrite(book: Book): BookProgress? = fetchBookProgress(book)
+        suspend fun uploadBookProgress(progress: BookProgress): Boolean
     }
 
     private object DefaultCloudProgressSyncPort : CloudProgressSyncPort {
@@ -98,6 +104,15 @@ object BookController {
 
         override suspend fun fetchBookProgress(book: Book): BookProgress? =
             AppWebDavShared.getBookProgress(book)
+
+        override suspend fun fetchBookProgressForWrite(book: Book): BookProgress? =
+            AppWebDavShared.getBookProgressForWrite(book)
+
+        override suspend fun uploadBookProgress(progress: BookProgress): Boolean {
+            var uploaded = false
+            AppWebDavShared.uploadBookProgress(progress) { uploaded = true }
+            return uploaded
+        }
 
         override fun currentTimeMillis(): Long = systemCurrentTimeMillis()
     }
@@ -191,18 +206,20 @@ object BookController {
             .getOrNull() ?: return
         if (progress.durChapterTime <= book.durChapterTime) return
 
-        // 跨网络期间可能已有本地 saveBookProgress 写入，重查最新行再按进度列 PATCH
-        val latest = bookDao.getBook(bookUrl) ?: return
-        if ((latest.type and BookType.notShelf) > 0) return
-        if (progress.durChapterTime <= latest.durChapterTime) return
-        bookDao.updateProgress(
-            bookUrl = latest.bookUrl,
-            durChapterIndex = progress.durChapterIndex,
-            durChapterPos = progress.durChapterPos,
-            durChapterTime = progress.durChapterTime,
-            durChapterTitle = progress.durChapterTitle,
-        )
-        bookDao.upSyncTime(latest.bookUrl, port.currentTimeMillis())
+        withProgressLock(book.name, book.author) {
+            // 跨网络期间可能已有本地 saveBookProgress 写入，重查最新行再按进度列 PATCH
+            val latest = bookDao.getBook(bookUrl) ?: return@withProgressLock
+            if ((latest.type and BookType.notShelf) > 0) return@withProgressLock
+            if (progress.durChapterTime <= latest.durChapterTime) return@withProgressLock
+            bookDao.updateProgress(
+                bookUrl = latest.bookUrl,
+                durChapterIndex = progress.durChapterIndex,
+                durChapterPos = progress.durChapterPos,
+                durChapterTime = progress.durChapterTime,
+                durChapterTitle = progress.durChapterTitle,
+            )
+            bookDao.upSyncTime(latest.bookUrl, port.currentTimeMillis())
+        }
     }
 
     private fun markBookProgressSynced(bookUrl: String) {
@@ -516,27 +533,38 @@ object BookController {
             }.getOrElse { null }
         }
         if (content != null) {
-            content = ContentProcessorProviders.get().getContent(
-                book, chapter, content, includeTitle = false, useReplace = true
-            ).toString()
             val bookSource = if (!book.isLocal) {
                 AppDbProviders.get().bookSourceDao.getBookSource(book.origin)
             } else null
-            return returnData.setData(transformProxyImagesIfNeeded(content, book, bookSource))
+            return returnData.setData(bookContentData(parameters, book, chapter, content, bookSource))
         }
         val bookSource = AppDbProviders.get().bookSourceDao.getBookSource(book.origin)
             ?: return returnData.setErrorMsg("未找到书源")
         try {
-            content = WebBook.getContentAwait(bookSource, book, chapter).let {
-                ContentProcessorProviders.get().getContent(
-                    book, chapter, it, includeTitle = false, useReplace = true
-                ).toString()
-            }
-            returnData.setData(transformProxyImagesIfNeeded(content, book, bookSource))
+            content = WebBook.getContentAwait(bookSource, book, chapter)
+            returnData.setData(bookContentData(parameters, book, chapter, content, bookSource))
         } catch (e: Exception) {
             returnData.setErrorMsg(e.stackTraceStr)
         }
         return returnData
+    }
+
+    private suspend fun bookContentData(
+        parameters: Map<String, List<String>>,
+        book: Book,
+        chapter: BookChapter,
+        content: String,
+        source: BookSource?,
+    ): Any {
+        val processor = ContentProcessorProviders.get()
+        if (parameters["offsetMap"]?.firstOrNull() != "v1") {
+            val body = processor.getContent(book, chapter, content, includeTitle = false, useReplace = true)
+            return transformProxyImagesIfNeeded(body.toString(), book, source)
+        }
+        val body = processor.getBookContent(book, chapter, content, includeTitle = false, useReplace = true)
+        val webContent = transformProxyImagesIfNeeded(body.toString(), book, source)
+        val displayTitle = chapter.getDisplayTitle(processor.getTitleReplaceRules(book), book.getUseReplaceRule())
+        return BookOffsetMap.response(book, chapter.url, displayTitle, body, webContent)
     }
 
     private val imgTagRegex = Regex("""<img[^>]*\ssrc=['"]([^'"]*(?:['"][^>]+\})?)['"][^>]*>""", RegexOption.IGNORE_CASE)
@@ -690,33 +718,100 @@ object BookController {
      * 保存进度
      */
     suspend fun saveBookProgress(postData: String?): ReturnData {
-        val returnData = ReturnData()
-        GSON.fromJsonObject<BookProgress>(postData)
+        val response = ReturnData()
+        val progress = GSON.fromJsonObject<BookProgress>(postData)
             .onFailure { it.printStackTraceOnDebug() }
-            .getOrNull()?.let { bookProgress ->
-                AppDbProviders.get().bookDao.getBook(bookProgress.name, bookProgress.author)?.let { book ->
-                    book.durChapterIndex = bookProgress.durChapterIndex
-                    book.durChapterPos = bookProgress.durChapterPos
-                    book.durChapterTitle = bookProgress.durChapterTitle
-                    book.durChapterTime = bookProgress.durChapterTime
-                    AppWebDavShared.uploadBookProgress(bookProgress) {
-                        book.syncTime = systemCurrentTimeMillis()
-                    }
-                    AppDbProviders.get().bookDao.update(book)
-                    markBookProgressSynced(book.bookUrl)
-                    // ReadBook 同步 (app 端 ReadBook 单例未下沉, 通过 provider 注入):
-                    // 当前阅读书与进度书同名同作者时, 更新 ReadBook.webBookProgress
-                    val readBookProvider = ReadBookStateProviders.getOrNull()
-                    if (readBookProvider != null &&
-                        readBookProvider.currentBookName == bookProgress.name &&
-                        readBookProvider.currentBookAuthor == bookProgress.author
-                    ) {
-                        readBookProvider.setWebBookProgress(bookProgress)
-                    }
-                    return returnData.setData("")
-                }
+            .getOrNull() ?: return response.setErrorMsg("格式不对")
+        val fields = GSON.fromJsonObject<JsonObject>(postData).getOrNull()
+        val baseField = fields?.get("baseDurChapterTime")
+        val base = (baseField as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+        val force = (fields?.get("writeMode") as? JsonPrimitive)?.content == "force"
+        if (baseField != null && (base == null || base < 0)) {
+            return response.setErrorMsg("baseDurChapterTime 格式不对")
+        }
+        return withProgressLock(progress.name, progress.author) {
+            val dao = AppDbProviders.get().bookDao
+            val book = dao.getBook(progress.name, progress.author)
+                ?: return@withProgressLock response.setErrorMsg("格式不对")
+            if (base == null) {
+                // Keep the legacy write order and response.
+                book.durChapterIndex = progress.durChapterIndex
+                book.durChapterPos = progress.durChapterPos
+                book.durChapterTitle = progress.durChapterTitle
+                book.durChapterTime = progress.durChapterTime
+                AppWebDavShared.uploadBookProgress(progress) { book.syncTime = systemCurrentTimeMillis() }
+                dao.update(book)
+                markBookProgressSynced(book.bookUrl)
+                publishWebProgress(progress)
+                return@withProgressLock response.setData("")
             }
-        return returnData.setErrorMsg("格式不对")
+
+            val port = cloudProgressSyncPort
+            val enabled = port.isEnabled()
+            val remote = if (enabled) runCatching { port.fetchBookProgressForWrite(book) } else null
+            currentCoroutineContext().ensureActive()
+            val cloud = remote?.getOrNull()
+            // A native reader can update the row during the cloud GET.
+            val latest = dao.getBook(book.bookUrl)
+                ?: return@withProgressLock response.setErrorMsg("未找到书籍")
+            val local = BookProgress(latest)
+            val observed = listOfNotNull(local, cloud)
+            val cloudStatus = if (enabled) "skipped" else "disabled"
+            if (!force && observed.any {
+                    it.durChapterTime > base &&
+                        (it.durChapterIndex != progress.durChapterIndex || it.durChapterPos != progress.durChapterPos)
+                }
+            ) {
+                return@withProgressLock response.setData(
+                    mapOf("status" to "conflict", "progress" to observed.maxBy { it.durChapterTime }, "cloud" to cloudStatus)
+                )
+            }
+
+            dao.updateProgress(
+                bookUrl = latest.bookUrl,
+                durChapterIndex = progress.durChapterIndex,
+                durChapterPos = progress.durChapterPos,
+                durChapterTime = progress.durChapterTime,
+                durChapterTitle = progress.durChapterTitle,
+            )
+            val uploadStatus = when {
+                !enabled || remote?.isFailure == true -> cloudStatus
+                port.uploadBookProgress(progress) -> {
+                    dao.upSyncTime(latest.bookUrl, port.currentTimeMillis())
+                    markBookProgressSynced(latest.bookUrl)
+                    "uploaded"
+                }
+                else -> "failed"
+            }
+            publishWebProgress(progress)
+            response.setData(mapOf("status" to "saved", "progress" to progress, "cloud" to uploadStatus))
+        }
+    }
+
+    private class ProgressLock(val mutex: Mutex = Mutex(), var users: Int = 0)
+
+    private val progressLocksMonitor = SynchronizedObject()
+    private val progressLocks = mutableMapOf<Pair<String, String>, ProgressLock>()
+
+    private suspend fun <T> withProgressLock(name: String, author: String, action: suspend () -> T): T {
+        val key = name to author
+        val lock = synchronized(progressLocksMonitor) {
+            progressLocks.getOrPut(key) { ProgressLock() }.also { it.users++ }
+        }
+        try {
+            return lock.mutex.withLock { action() }
+        } finally {
+            synchronized(progressLocksMonitor) {
+                if (--lock.users == 0) progressLocks.remove(key)
+            }
+        }
+    }
+
+    private fun publishWebProgress(progress: BookProgress) {
+        val reader = ReadBookStateProviders.getOrNull()
+        if (reader != null && reader.currentBookName == progress.name && reader.currentBookAuthor == progress.author) {
+            reader.setWebBookProgress(progress)
+        }
     }
 
     /**

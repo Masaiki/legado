@@ -1,6 +1,12 @@
 package io.legado.app.ui.book.read.page.provider
 
 import io.legado.app.constant.AppPattern
+import io.legado.app.help.book.JvmLocalBookLocator
+import io.legado.app.help.book.LocalBookLocators
+import io.legado.app.model.fileBook.EpubFile
+import io.legado.app.model.fileBook.FileBookAccessor
+import io.legado.app.model.fileBook.FileBookProviders
+import io.legado.app.model.fileBook.TextFile
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.ReplaceRule
@@ -17,6 +23,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.lang.reflect.Proxy
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class WebReadAloudOffsetTest {
 
@@ -178,4 +188,110 @@ class WebReadAloudOffsetTest {
         assertEquals(fixture.paragraphIndent + ChapterContentParserShared.srcReplaceChar, imageLine.text)
         assertEquals(29, textImageLines.first { it.paragraphNum == 6 }.chapterPosition)
     }
+    @Test
+    fun offsetResponseMatchesNativeStartsForCachedOnlineBody() = runBlocking {
+        val cached = book.copy(origin = "https://example.test")
+        val result = checkNotNull(layoutBookOffsetMap(
+            cached, displayTitle, body, fixture.webContent, 0, fixture.paragraphIndent,
+        ))
+        assertEquals(7, result.bodyOffset)
+        assertEquals(fixture.nativeBodyLineStarts.take(6), result.paragraphs.map { it.nativeStart })
+        assertEquals(listOf(16, 19, 24, 26, 88, 100), result.paragraphs.map { it.nativeEnd })
+        assertEquals("　　尾&End\n　　末", result.paragraphs.last().text)
+        result.paragraphs.forEach { segment ->
+            assertTrue(segment.exact)
+            assertEquals(fixture.nativeText.substring(segment.nativeStart, segment.nativeEnd), segment.text)
+        }
+    }
+
+    @Test
+    fun txtByteSliceProducesTheSameNativeOffsets() = runBlocking {
+        val file = File.createTempFile("web-offset-fixture", ".txt")
+        file.writeText(fixture.rawContent)
+        val previous = runCatching { FileBookProviders.get() }.getOrNull()
+        FileBookProviders.register(Proxy.newProxyInstance(
+            FileBookAccessor::class.java.classLoader,
+            arrayOf(FileBookAccessor::class.java),
+        ) { _, method, _ ->
+            when (method.name.substringBefore('-')) {
+                "getBookInputStream" -> file.inputStream()
+                else -> error("Unexpected file call: ${method.name}")
+            }
+        } as FileBookAccessor)
+        try {
+            val local = book.copy(bookUrl = file.absolutePath, originName = file.name, charset = "UTF-8")
+            val localChapter = chapter.copy(start = 0, end = file.length())
+            val raw = TextFile(local).getContent(localChapter)
+            val localBody = ContentProcessorShared(local.name, local.origin, DefaultContentProcessorDeps())
+                .getContent(local, localChapter, raw, includeTitle = false, chineseConvert = false)
+            assertEquals(fixture.webContent, localBody.toString())
+            val result = checkNotNull(layoutBookOffsetMap(
+                local, displayTitle, localBody, localBody.toString(), 0, fixture.paragraphIndent,
+            ))
+            assertEquals(fixture.nativeBodyLineStarts.take(6), result.paragraphs.map { it.nativeStart })
+        } finally {
+            FileBookProviders::class.java.getDeclaredField("impl").apply {
+                isAccessible = true
+                set(null, previous)
+            }
+            file.delete()
+        }
+    }
+
+    @Test
+    fun epubXhtmlExtractionNormalizesTextBeforeOffsetMapping() = runBlocking {
+        val file = File.createTempFile("web-offset-fixture", ".epub")
+        val resources = mapOf(
+            "META-INF/container.xml" to """
+                <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+                  <rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>
+            """.trimIndent(),
+            "book.opf" to """
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier id="id">fixture</dc:identifier><dc:title>测试</dc:title>
+                  </metadata>
+                  <manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest>
+                  <spine><itemref idref="chapter"/></spine>
+                </package>
+            """.trimIndent(),
+            "chapter.xhtml" to """
+                <html xmlns="http://www.w3.org/1999/xhtml"><body>
+                  <p>甲 A😀<img src="inline.jpg"/>乙</p><p>　</p><p>？！</p>
+                  <p>尾&amp;End<br/>末</p>
+                </body></html>
+            """.trimIndent(),
+        )
+        ZipOutputStream(file.outputStream()).use { zip ->
+            resources.forEach { (path, content) ->
+                zip.putNextEntry(ZipEntry(path))
+                zip.write(content.encodeToByteArray())
+                zip.closeEntry()
+            }
+        }
+        val previous = runCatching { LocalBookLocators.get() }.getOrNull()
+        LocalBookLocators.register(JvmLocalBookLocator())
+        try {
+            val local = book.copy(bookUrl = file.absolutePath, originName = file.name, coverUrl = file.absolutePath)
+            local.config.imageStyle = Book.imgStyleText
+            val localChapter = chapter.copy(url = "chapter.xhtml")
+            val raw = checkNotNull(EpubFile.getContent(local, localChapter))
+            val localBody = ContentProcessorShared(local.name, local.origin, DefaultContentProcessorDeps())
+                .getContent(local, localChapter, raw, includeTitle = false, chineseConvert = false)
+            val result = checkNotNull(layoutBookOffsetMap(
+                local, displayTitle, localBody, localBody.toString(), 0, fixture.paragraphIndent,
+            ))
+            assertEquals(listOf(7, 17, 22, 30), result.paragraphs.map { it.nativeStart })
+            assertEquals(listOf("　　甲 A😀▩乙", "　　？！", "　　尾&End", "　　末"), result.paragraphs.map { it.text })
+        } finally {
+            EpubFile.clear()
+            LocalBookLocators::class.java.getDeclaredField("impl").apply {
+                isAccessible = true
+                set(null, previous)
+            }
+            file.delete()
+        }
+    }
+
 }

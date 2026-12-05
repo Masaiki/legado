@@ -362,6 +362,7 @@ object PaginationEngine {
                 }
 
                 val textLine = TextLine(isImage = true)
+                textLine.paragraphNum = line.paragraphNum
                 textLine.text = " "
                 textLine.lineTop = durY + config.paddingTop
                 textLine.lineBottom = durY + line.imageHeight + config.paddingTop
