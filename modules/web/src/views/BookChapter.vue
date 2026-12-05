@@ -1147,6 +1147,9 @@ onMounted(async () => {
   }
   onResize()
   window.addEventListener('resize', onResize)
+  // 先登记当前书：loadWebCatalog 以 readingBook 判定响应是否过期，刷新/直开章节页时内存里的
+  // readingBook 是空的，不先登记会把唯一的目录响应当成过期丢弃（"目录请求已失效"）
+  store.setReadingBook(book, base)
   loadingWrapper(
     store.loadWebCatalog(book).then(chapters => {
       const serverIndex = Number(sessionStorage.getItem('serverChapterIndex'))

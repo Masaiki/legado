@@ -626,6 +626,14 @@ async function main() {
     await darkContext.close()
 
     assert.equal(consoleErrors.length, 0, `Unexpected page errors: ${consoleErrors.join('; ')}`)
+    // Reload directly on a chapter page (refresh / opened URL): the catalog must load
+    // (regression: "目录请求已失效" when readingBook was not registered before the catalog request)
+    await openReaderBook(page, baseUrl, books[0])
+    await page.waitForSelector('[data-paragraph-index="0"]')
+    await page.reload({ waitUntil: 'networkidle' })
+    await page.waitForSelector('[data-paragraph-index="0"]', { timeout: 10000 })
+    assert.equal(consoleErrors.length, 0, `Unexpected page errors after reload: ${consoleErrors.join('; ')}`)
+
     console.log('[E2E] ALL SCENARIOS PASSED!')
     console.log(`[E2E] Screenshots saved to ${screenshotDir}`)
   } finally {
