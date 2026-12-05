@@ -2,7 +2,11 @@ package io.legado.app.web.api
 
 import io.legado.app.constant.AppPattern
 import io.legado.app.data.entities.HttpTTS
+import io.legado.app.help.http.CookieJarBridgeHolder
+import io.legado.app.help.http.cookieJarHeader
 import io.legado.app.help.tts.HttpTtsRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -14,6 +18,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Response
 import okio.IOException
 import java.net.InetAddress
 import java.net.ProtocolException
@@ -54,38 +59,36 @@ internal actual object WebHttpTts {
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    actual fun unavailableReason(source: HttpTTS): String? {
-        if (source.id !in approvedSources && (
-            source.enableDangerousApi == true || source.enabledCookieJar == true ||
-                listOf(source.header, source.loginUrl, source.loginUi, source.loginCheckJs, source.jsLib)
-                    .any { !it.isNullOrBlank() }
-            )
-        ) return "需要管理员授权"
-        if (!source.loginCheckJs.isNullOrBlank() || !source.jsLib.isNullOrBlank()) {
-            return "网页朗读源需要静态请求规则"
-        }
+    actual fun unavailableReason(source: HttpTTS): String? =
+        unavailableReason(source, approvedSources, privateTargets[source.id].orEmpty())
+
+    internal fun unavailableReason(source: HttpTTS, approvedIds: Set<Long>, allowedOrigins: List<HttpUrl>): String? {
+        if (isSensitive(source) && source.id !in approvedIds) return "需要管理员授权"
+        if (source.url.isBlank()) return "网页朗读源需要 HTTP 请求规则"
+        // Listing never evaluates a script. A generated destination is checked on the actual call.
+        if (usesNativeRules(source)) return null
         return try {
             val rendered = rule(source, "", 10)
-            val optionsOffset = AppPattern.urlParamPattern.find(rendered)?.range
-            val target = rendered.take(optionsOffset?.first ?: rendered.length)
+            val target = rendered.take(AppPattern.urlParamPattern.find(rendered)?.range?.first ?: rendered.length)
                 .toHttpUrlOrNull() ?: return "网页朗读源需要有效的 HTTP 地址"
-            if (source.id !in approvedSources && (
-                target.queryParameterNames.any { it.lowercase() in secretParams } ||
-                    optionsOffset?.let {
-                        (Json.parseToJsonElement(rendered.substring(it.last + 1)) as JsonObject).containsKey("headers")
-                    } == true
-                )
-            ) return "需要管理员授权"
-            val literal = literalAddress(target.host)
-            if (target.host.trimEnd('.') in metadataHosts || literal?.let {
-                metadataAddress(it) || (!publicAddress(it) && privateTargets[source.id].orEmpty().none { approved ->
-                    sameOrigin(approved, target)
-                })
-            } == true) "目标地址需要管理员授权" else null
+            if (blockedTarget(target, allowedOrigins.any { sameOrigin(it, target) })) {
+                "目标地址不允许在网页使用"
+            } else null
         } catch (_: IllegalArgumentException) {
-            "网页朗读源需要有效的 HTTP 地址和静态请求规则"
+            "网页朗读源需要有效的 HTTP 地址和请求规则"
         }
     }
+
+    private fun isSensitive(source: HttpTTS) =
+        source.enableDangerousApi == true || source.enabledCookieJar == true ||
+            !source.loginUrl.isNullOrBlank() || !source.loginUi.isNullOrBlank()
+
+    private fun usesNativeRules(source: HttpTTS): Boolean =
+        isSensitive(source) || !source.loginCheckJs.isNullOrBlank() || !source.jsLib.isNullOrBlank() ||
+            listOf(source.url, source.header.orEmpty()).any { rule ->
+                AppPattern.JS_PATTERN.containsMatchIn(rule) ||
+                    "{{" in variables.replace(rule, "") || scriptOption.containsMatchIn(rule)
+            }
 
     actual suspend fun synthesize(source: HttpTTS, text: String, speed: Int): TtsAudio =
         synthesize(source, text, speed, Dns.SYSTEM, privateTargets[source.id].orEmpty())
@@ -97,7 +100,7 @@ internal actual object WebHttpTts {
         resolver: Dns,
         allowedOrigins: List<HttpUrl>,
     ): TtsAudio {
-        val rule = rule(source, text, speed)
+        val renderedRule = if (usesNativeRules(source)) null else rule(source, text, speed)
         // DNS answers are the very addresses OkHttp will connect to. No second resolver or proxy is involved.
         val client = baseClient.newBuilder().dns { host ->
             resolver.lookup(host).also { addresses ->
@@ -113,20 +116,37 @@ internal actual object WebHttpTts {
             for (hop in 0..5) {
                 val target = request.url
                 val allowed = allowedOrigins.any { sameOrigin(it, target) }
-                // OkHttp can bypass the DNS callback for IP literals.
-                if (target.username.isNotEmpty() || target.password.isNotEmpty() ||
-                    target.host.trimEnd('.').lowercase() in metadataHosts ||
-                    target.host.contains('%') || literalAddress(target.host)?.let {
-                        metadataAddress(it) || (!allowed && !publicAddress(it))
-                    } == true
-                ) throw DeniedTarget()
+                if (blockedTarget(target, allowed)) throw DeniedTarget()
 
                 // A private-DNS allowance is scoped to an exact origin, including scheme and port.
                 if (!allowed && allowedOrigins.any { it.host == target.host }) throw DeniedTarget()
                 if (request.header("Host") != null) throw DeniedTarget()
-                val response = chain.proceed(request)
+                val outgoing = if (request.header(cookieJarHeader) != null) {
+                    request.newBuilder().removeHeader(cookieJarHeader).build()
+                } else request
+                val bridge = if (source.enabledCookieJar == true) CookieJarBridgeHolder.get() else null
+                val response = chain.proceed(bridge?.loadRequest(outgoing) ?: outgoing)
+                if (bridge != null) {
+                    try {
+                        bridge.saveResponse(response)
+                    } catch (error: Throwable) {
+                        response.close()
+                        throw error
+                    }
+                }
                 val location = response.header("Location")
-                if (response.code !in redirectStatuses || location == null) return@addInterceptor response
+                if (response.code !in redirectStatuses || location == null) {
+                    if (!source.loginCheckJs.isNullOrBlank()) {
+                        // The script may read the body itself. Establish EOF within the limit before exposing it.
+                        try {
+                            checkBodySize(response)
+                        } catch (error: IOException) {
+                            response.close()
+                            throw error
+                        }
+                    }
+                    return@addInterceptor response
+                }
                 response.close()
                 val next = target.resolve(location) ?: throw DeniedTarget()
                 if (!sameOrigin(origin, next)) throw DeniedTarget()
@@ -141,29 +161,41 @@ internal actual object WebHttpTts {
         }.build()
 
         return try {
-            HttpTtsRequest.audioResponse(source, rule, client) { response ->
-                if (!response.isSuccessful) {
-                    throw TtsFailure(TtsError.UPSTREAM_ERROR, response.code in 500..599)
+            withContext(Dispatchers.IO) {
+                HttpTtsRequest.audioResponse(source, text, speed, renderedRule, client) {
+                    readAudio(it, source.contentType)
                 }
-                val rawType = response.header("Content-Type")
-                val mediaType = rawType?.toMediaTypeOrNull()
-                if (mediaType?.type != "audio" || mediaType.subtype == "*" ||
-                    HttpTtsRequest.checkContentType(rawType, source.contentType) != HttpTtsRequest.ContentTypeVerdict.OK
-                ) throw TtsFailure(TtsError.UNSUPPORTED_AUDIO)
-                val body = response.body
-                if (body.contentLength() > TTS_AUDIO_LIMIT || body.source().request(TTS_AUDIO_LIMIT + 1L)) {
-                    throw TtsFailure(TtsError.UNSUPPORTED_AUDIO)
-                }
-                TtsAudio(mediaType.toString(), body.source().readByteArray())
             }
         } catch (_: DeniedTarget) {
             throw TtsFailure(TtsError.SOURCE_NOT_ALLOWED)
+        } catch (_: AudioTooLarge) {
+            throw TtsFailure(TtsError.UNSUPPORTED_AUDIO)
         } catch (_: SocketTimeoutException) {
             throw TtsFailure(TtsError.TIMEOUT, true)
         } catch (error: IOException) {
             val retryable = error !is SSLHandshakeException && error !is SSLPeerUnverifiedException &&
                 error !is ProtocolException
             throw TtsFailure(TtsError.UPSTREAM_ERROR, retryable)
+        }
+    }
+
+    private fun readAudio(response: Response, expectedType: String?): TtsAudio {
+        if (!response.isSuccessful) {
+            throw TtsFailure(TtsError.UPSTREAM_ERROR, response.code in 500..599)
+        }
+        val rawType = response.header("Content-Type")
+        val mediaType = rawType?.toMediaTypeOrNull()
+        if (mediaType?.type != "audio" || mediaType.subtype == "*" ||
+            HttpTtsRequest.checkContentType(rawType, expectedType) != HttpTtsRequest.ContentTypeVerdict.OK
+        ) throw TtsFailure(TtsError.UNSUPPORTED_AUDIO)
+        checkBodySize(response)
+        return TtsAudio(mediaType.toString(), response.body.source().readByteArray())
+    }
+
+    private fun checkBodySize(response: Response) {
+        val body = response.body
+        if (body.contentLength() > TTS_AUDIO_LIMIT || body.source().request(TTS_AUDIO_LIMIT + 1L)) {
+            throw AudioTooLarge()
         }
     }
 
@@ -237,6 +269,12 @@ internal actual object WebHttpTts {
     private fun sameOrigin(a: HttpUrl, b: HttpUrl) =
         a.scheme == b.scheme && a.host == b.host && a.port == b.port
 
+    // OkHttp may skip the DNS callback for literal addresses.
+    private fun blockedTarget(target: HttpUrl, allowed: Boolean): Boolean =
+        target.username.isNotEmpty() || target.password.isNotEmpty() ||
+            target.host.trimEnd('.').lowercase() in metadataHosts || '%' in target.host ||
+            literalAddress(target.host)?.let { metadataAddress(it) || (!allowed && !publicAddress(it)) } == true
+
     private fun literalAddress(host: String): InetAddress? =
         if (':' in host || host.all { it.isDigit() || it == '.' }) InetAddress.getByName(host) else null
 
@@ -259,11 +297,12 @@ internal actual object WebHttpTts {
     }
 
     private class DeniedTarget : IOException()
+    private class AudioTooLarge : IOException()
     private val variables = Regex("\\{\\{\\s*(speakText|speakSpeed)\\s*}}")
     private const val marker = "__LEGADO_WEB_TTS_TEXT__"
     private const val speedMarker = -97789651
     private val optionKeys = setOf("method", "headers", "body")
-    private val secretParams = setOf("token", "access_token", "api_key", "apikey", "key", "signature", "sig", "password")
+    private val scriptOption = Regex("\"(?:js|webJs)\"\\s*:")
     private val blockedHeaders = setOf("host", "proxy", "proxy-authorization", "connection", "transfer-encoding", "content-length", "upgrade")
     private val redirectStatuses = setOf(301, 302, 303, 307, 308)
     private val metadataAddresses = listOf(

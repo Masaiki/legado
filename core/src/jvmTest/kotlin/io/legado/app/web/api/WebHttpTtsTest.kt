@@ -2,6 +2,12 @@ package io.legado.app.web.api
 
 import com.sun.net.httpserver.HttpServer
 import io.legado.app.data.entities.HttpTTS
+import io.legado.app.help.image.ImageOps
+import io.legado.app.model.SharedJsScope
+import io.legado.app.model.script.JsBindingInjector
+import io.legado.app.model.script.JsEngines
+import io.legado.app.model.script.quickjs.QuickJsJsEngine
+import io.legado.app.model.script.quickjs.QuickJsSharedJsScopeBase
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -9,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -18,6 +25,8 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WebHttpTtsTest {
@@ -39,6 +48,68 @@ class WebHttpTtsTest {
     }
 
     @Test
+    fun evaluatesNativeJsTemplateAndLoginCheck() = runBlocking {
+        registerJs()
+        val hits = AtomicInteger()
+        withServer({ exchange ->
+            hits.incrementAndGet()
+            assertEquals("q=A & B \"中文\"&rate=6&lib=14", URLDecoder.decode(exchange.requestURI.rawQuery, "UTF-8"))
+            exchange.responseHeaders.set("Content-Type", "audio/mpeg")
+            exchange.sendResponseHeaders(200, 2)
+            exchange.responseBody.write(byteArrayOf(1, 2))
+        }) { url ->
+            val source = HttpTTS(
+                14, url = "$url?q={{java.encodeURI(speakText)}}&rate={{(speakSpeed-10)*2}}&lib={{plusOne(speakSpeed)}}",
+                jsLib = "function plusOne(speed) { return speed+1; }",
+                loginCheckJs = "if (speakSpeed !== 13) throw new Error('speed'); result;",
+            )
+            assertNull(WebHttpTts.unavailableReason(source, emptySet(), emptyList()))
+            val allowed = listOf(url.toHttpUrl())
+            assertEquals("audio/mpeg", WebHttpTts.synthesize(source, "A & B \"中文\"", 13, Dns.SYSTEM, allowed).mime)
+            val failure = assertFailsWith<Exception> {
+                WebHttpTts.synthesize(source.copy(loginCheckJs = "throw new Error('login check ran')"),
+                    "A & B \"中文\"", 13, Dns.SYSTEM, allowed)
+            }
+            assertTrue(failure.message.orEmpty().contains("login check ran"))
+            assertEquals(2, hits.get())
+        }
+    }
+
+    @Test
+    fun generatedPrivateTargetIsDeniedAndSensitiveSourcesRequireApproval() = runBlocking {
+        registerJs()
+        val hits = AtomicInteger()
+        withServer({ exchange ->
+            hits.incrementAndGet()
+            exchange.responseHeaders.set("Content-Type", "audio/mpeg")
+            exchange.sendResponseHeaders(200, 1)
+            exchange.responseBody.write(1)
+        }) { url ->
+            val source = HttpTTS(15, url = "@js:'http://' + '127.0.0.1:${url.toHttpUrl().port}/'")
+            assertNull(WebHttpTts.unavailableReason(source, emptySet(), emptyList()))
+            val denied = assertFailsWith<TtsFailure> {
+                WebHttpTts.synthesize(source, "test", 10, Dns.SYSTEM, emptyList())
+            }
+            assertEquals(TtsError.SOURCE_NOT_ALLOWED, denied.error)
+            assertEquals(0, hits.get())
+
+            val allowed = listOf(url.toHttpUrl())
+            val sensitiveSources = listOf(
+                source.copy(enableDangerousApi = true), source.copy(enabledCookieJar = true),
+                source.copy(loginUrl = "function login() {}"), source.copy(loginUi = "[]"),
+            )
+            sensitiveSources.forEach {
+                assertNotNull(WebHttpTts.unavailableReason(it, emptySet(), allowed))
+                assertNull(WebHttpTts.unavailableReason(it, setOf(it.id), allowed))
+            }
+            assertEquals("audio/mpeg", WebHttpTts.synthesize(sensitiveSources.first(), "test", 10, Dns.SYSTEM, allowed).mime)
+            assertEquals(1, hits.get())
+            assertNull(WebHttpTts.unavailableReason(source.copy(jsLib = "function foo() {}", header = "@js:'{}'"),
+                emptySet(), emptyList()))
+        }
+    }
+
+    @Test
     fun enforcesMimeAndStreamingSizeBound() = runBlocking {
         withServer({ exchange ->
             val audio = exchange.requestURI.path == "/large"
@@ -50,6 +121,12 @@ class WebHttpTtsTest {
                 val error = assertFailsWith<TtsFailure> { execute("$url$path", url) }
                 assertEquals(TtsError.UNSUPPORTED_AUDIO, error.error)
             }
+            registerJs()
+            val source = HttpTTS(17, url = "${url}large", loginCheckJs = "throw new Error('must bound body first')")
+            val error = assertFailsWith<TtsFailure> {
+                WebHttpTts.synthesize(source, "text", 10, Dns.SYSTEM, listOf(url.toHttpUrl()))
+            }
+            assertEquals(TtsError.UNSUPPORTED_AUDIO, error.error)
         }
     }
 
@@ -109,6 +186,20 @@ class WebHttpTtsTest {
             assertTrue(withTimeout(5000) { disconnected.await() })
             upstream.join(5000)
         }
+    }
+
+    private fun registerJs() {
+        JsEngines.registerProvider { QuickJsJsEngine }
+        val inlineScopes = object : QuickJsSharedJsScopeBase() {
+            override fun cachedJsLibContent(name: String): String? = null
+            override fun storeJsLibContent(name: String, content: String) = Unit
+            override fun downloadJsLibContent(url: String): String? = error("Unexpected library download")
+            override fun jsLibDownloadFailedException(url: String) = IllegalStateException("Library download failed")
+        }
+        SharedJsScope.registerProviders { inlineScopes }
+        JsBindingInjector.registerImageOps(Proxy.newProxyInstance(
+            ImageOps::class.java.classLoader, arrayOf(ImageOps::class.java),
+        ) { _, method, _ -> error("Unexpected image operation: ${method.name}") } as ImageOps)
     }
 
     private suspend fun execute(rule: String, approved: String?) = WebHttpTts.synthesize(

@@ -465,32 +465,25 @@ open class AnalyzeUrlCore(
     suspend fun getResponseAwait(): KmpResponse =
         withSourceOperationTimeout { sourceResponseCall { it } }
 
-    /** Isolated Web TTS client owns DNS, redirects and retries. Consume while cancellation still owns the call. */
-    internal suspend fun <T> consumeLiteralResponse(client: KmpHttpClient, consume: (KmpResponse) -> T): T =
-        concurrentRateLimiter.withLimit {
-            client.newCallConsume(0, {
+    /**
+     * Consume in the call callback so coroutine cancellation can interrupt reading the response body.
+     * Web TTS supplies the main request client and owns retries. Literal rules skip native cookie state.
+     */
+    internal suspend fun <T> sourceResponseCall(
+        client: KmpHttpClient? = null,
+        consume: (KmpResponse) -> T,
+    ): T = concurrentRateLimiter.withLimit {
+        if (!literalRequest) setCookie()
+        try {
+            (client ?: getClient()).newCallConsume(if (client == null) option?.retry ?: 0 else 0, {
                 addHeaders(headerMap)
+                if (client == null) tagKmp(String::class, rawUrl)
                 configureRequest()
             }, consume)
+        } finally {
+            if (!literalRequest) saveCookie()
         }
-
-    /**
-     * 书源请求公共路径: 限流排队/setCookie/统一请求配置/saveCookie, 最终响应体由 [consume]
-     * 在回调内读取 (取消可中断), raw 响应本身不关闭交调用方。
-     */
-    private suspend fun <T> sourceResponseCall(consume: (KmpResponse) -> T): T =
-        concurrentRateLimiter.withLimit {
-            setCookie()
-            try {
-                getClient().newCallConsume(option?.retry ?: 0, {
-                    addHeaders(headerMap)
-                    tagKmp(String::class, rawUrl)
-                    configureRequest()
-                }, consume)
-            } finally {
-                saveCookie()
-            }
-        }
+    }
 
     /**
      * 一次书源操作的总剩余预算: 显式 callTimeout 在 1..timeLimit 内则保留,
