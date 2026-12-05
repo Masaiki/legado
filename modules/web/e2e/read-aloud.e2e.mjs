@@ -467,8 +467,19 @@ async function main() {
     await page.selectOption('[data-testid="ra-edge-voice-select"]', 'zh-CN-YunxiNeural')
     await page.evaluate(() => {
       const slider = document.querySelector('[data-testid="ra-rate-slider"]')
-      slider.value = '1.5'
-      slider.dispatchEvent(new Event('input', { bubbles: true }))
+      for (const v of ['1.2', '1.3', '1.4', '1.5']) {
+        slider.value = v
+        slider.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+    })
+    // 拖动中只更新显示值，不提交设置（避免逐步重新合成触发 429）
+    assert.equal((await page.textContent('[data-testid="ra-rate-value"]'))?.trim(), '1.5x')
+    assert.notEqual(
+      await page.evaluate(() => JSON.parse(localStorage.getItem('legado.web.readAloud.v1') || '{}').rate),
+      1.5,
+    )
+    await page.evaluate(() => {
+      document.querySelector('[data-testid="ra-rate-slider"]').dispatchEvent(new Event('change', { bubbles: true }))
     })
     const savedSettings = await page.evaluate(() =>
       JSON.parse(localStorage.getItem('legado.web.readAloud.v1') || '{}'),

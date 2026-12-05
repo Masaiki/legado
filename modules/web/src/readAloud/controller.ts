@@ -35,6 +35,8 @@ import type {
   Segment,
 } from './types'
 
+const MAX_RATE_LIMIT_RETRIES = 3
+
 export interface ReadAloudControllerOptions {
   settings?: ReadAloudSettings
   storage?: StorageLike | null
@@ -162,6 +164,8 @@ export class ReadAloudController {
   private speculativeLoadingKey: string | null = null
   private engineUnsubs: Array<() => void> = []
   private disposed = false
+  private rateLimitRetries = 0
+  private rateLimitTimer: ReturnType<typeof setTimeout> | null = null
 
   private readonly listeners: ControllerListenerMap = {
     snapshot: new Set(),
@@ -324,6 +328,7 @@ export class ReadAloudController {
       this.pausedDuringActivePlayback = true
     } else {
       // Aborting buffering/preparing cancels in-flight fetch/load cleanly; resume() restarts it.
+      this.clearRateLimitTimer()
       this.sessionAbort?.abort()
       this.sessionAbort = new AbortController()
       engine.stop()
@@ -374,7 +379,11 @@ export class ReadAloudController {
   async retry(): Promise<void> {
     if (this.disposed) return
     if (this.status !== 'error' && this.status !== 'paused') return
+    this.rateLimitRetries = 0
+    await this.restartCurrent()
+  }
 
+  private async restartCurrent(): Promise<void> {
     const retryChapterIdx = this.failedChapterIndex ?? this.pendingChapterIndex
     const gen = this.beginNewGeneration(/* clearCache */ false)
     const signal = this.sessionAbort!.signal
@@ -636,6 +645,7 @@ export class ReadAloudController {
     if (this.disposed) return
     this.disposed = true
     this.generation++
+    this.clearRateLimitTimer()
     this.sessionAbort?.abort()
     this.sessionAbort = null
     this.speculativeChapter = null
@@ -673,6 +683,7 @@ export class ReadAloudController {
 
   private beginNewGeneration(clearSpeculative: boolean): number {
     this.generation++
+    this.clearRateLimitTimer()
     if (this.sessionAbort) {
       this.sessionAbort.abort()
     }
@@ -854,6 +865,7 @@ export class ReadAloudController {
     if (this.status === 'idle' || this.status === 'ended' || this.status === 'error') return
 
     if (ev.state === 'playing') {
+      this.rateLimitRetries = 0
       this.status = 'playing'
       this.pauseReason = null
       this.pausedDuringActivePlayback = false
@@ -991,12 +1003,33 @@ export class ReadAloudController {
     this.emitSnapshot()
   }
 
+  private clearRateLimitTimer(): void {
+    if (this.rateLimitTimer === null) return
+    clearTimeout(this.rateLimitTimer)
+    this.rateLimitTimer = null
+  }
+
   private handleError(
     error: ReadAloudError,
     gen: number,
     failedChapterIndex: number | null,
   ): void {
     if (this.disposed || gen !== this.generation) return
+    // 服务端限流（含刚被取消、服务端尚未释放槽位的旧请求占满并发）：按 Retry-After 有界自动重试，
+    // 仍失败才进入可手动重试的错误态
+    if (error.code === 'RATE_LIMITED' && this.rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+      this.rateLimitRetries++
+      const delay = Math.min(Math.max(error.retryAfterMs ?? 1000, 500), 5000)
+      this.status = 'buffering'
+      this.failedChapterIndex = failedChapterIndex
+      this.emitSnapshot()
+      this.rateLimitTimer = setTimeout(() => {
+        this.rateLimitTimer = null
+        if (this.disposed || gen !== this.generation) return
+        void this.restartCurrent()
+      }, delay)
+      return
+    }
     this.status = 'error'
     this.pauseReason = null
     this.pausedDuringActivePlayback = false

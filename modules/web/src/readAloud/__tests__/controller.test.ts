@@ -414,6 +414,72 @@ describe('ReadAloudController state machine', () => {
     controller.dispose()
   })
 
+  it('auto-retries RATE_LIMITED with bounded backoff, then surfaces the error', async () => {
+    vi.useFakeTimers()
+    try {
+      const net = new FakeEngine('network')
+      const sys = new FakeEngine('system')
+      const controller = new ReadAloudController({
+        settings: { ...createDefaultReadAloudSettings(), engine: 'edge' },
+        networkEngine: net,
+        systemEngine: sys,
+      })
+      const errors: ReadAloudError[] = []
+      controller.on('error', (e) => errors.push(e))
+
+      let failuresLeft = 0
+      const armRateLimit = () =>
+        net.setNextPlayAction((call) => {
+          if (failuresLeft-- <= 0) {
+            net.emit('stateChange', { generation: call.generation, state: 'playing' })
+            return
+          }
+          armRateLimit()
+          net.emit('error', {
+            segmentId: call.segment.segmentId,
+            generation: call.generation,
+            error: { code: 'RATE_LIMITED', message: '请求过于频繁', recoverable: true, retryAfterMs: 2000 },
+          })
+        })
+
+      // 一次 429 后按 Retry-After 自动恢复，不进入错误态、不跳段
+      failuresLeft = 1
+      armRateLimit()
+      await controller.start(makeChapter(0, ['第一段。', '第二段。']))
+      expect(controller.getSnapshot().status).toBe('buffering')
+      await vi.advanceTimersByTimeAsync(1999)
+      expect(net.playCalls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(controller.getSnapshot().status).toBe('playing')
+      expect(net.playCalls).toHaveLength(2)
+      expect(net.playCalls[1].segment.paragraphIndex).toBe(0)
+      expect(errors).toHaveLength(0)
+
+      // 进入 playing 后计数清零；连续 4 次 429 时最多自动重试 3 次再报错
+      failuresLeft = 4
+      armRateLimit()
+      await controller.nextSegment()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(controller.getSnapshot().status).toBe('error')
+      expect(errors.map((e) => e.code)).toEqual(['RATE_LIMITED'])
+      expect(net.playCalls).toHaveLength(2 + 4)
+
+      // 退避期间暂停会取消定时重试
+      failuresLeft = 1
+      armRateLimit()
+      await controller.retry()
+      expect(controller.getSnapshot().status).toBe('buffering')
+      controller.pause()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(controller.getSnapshot().status).toBe('paused')
+      expect(net.playCalls).toHaveLength(7)
+
+      controller.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('cancels in-flight chapterLoader when stop() is called during preparing', async () => {
     const net = new FakeEngine('network')
     const sys = new FakeEngine('system')

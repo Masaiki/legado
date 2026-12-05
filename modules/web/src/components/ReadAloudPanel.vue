@@ -331,9 +331,10 @@
             min="0.5"
             max="3.0"
             step="0.1"
-            :value="settings.rate"
+            :value="draftRate ?? settings.rate"
             data-testid="ra-rate-slider"
-            @input="onRateChange(Number(($event.target as HTMLInputElement).value))"
+            @input="draftRate = Number(($event.target as HTMLInputElement).value)"
+            @change="commitDraftRate"
           />
           <button
             type="button"
@@ -343,7 +344,7 @@
           >
             +
           </button>
-          <span class="ra-rate-val" data-testid="ra-rate-value">{{ settings.rate.toFixed(1) }}x</span>
+          <span class="ra-rate-val" data-testid="ra-rate-value">{{ (draftRate ?? settings.rate).toFixed(1) }}x</span>
         </div>
       </div>
 
@@ -607,6 +608,14 @@ function onSystemVoiceChange(voiceURI: string) {
 
 function onHttpSourceChange(sourceId: string) {
   emit('updateSettings', { httpSourceId: sourceId })
+}
+
+// 拖动滑条只更新显示值，松手（change）才提交：每次提交都会作废并重新合成当前段，
+// 逐步提交会在服务端堆积来不及释放的合成请求，触发每客户端并发限制（429）
+const draftRate = ref<number | null>(null)
+function commitDraftRate() {
+  if (draftRate.value !== null) onRateChange(draftRate.value)
+  draftRate.value = null
 }
 
 function onRateChange(rate: number) {
