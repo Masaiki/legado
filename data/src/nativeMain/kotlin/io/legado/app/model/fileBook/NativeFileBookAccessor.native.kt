@@ -20,6 +20,7 @@ import io.legado.app.help.book.isPdf
 import io.legado.app.help.book.requireBookSaveDir
 import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.file.AppFilesDirs
+import io.legado.app.help.file.nativeStoredLocalRef
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
 import io.legado.app.utils.File
@@ -215,7 +216,7 @@ class NativeFileBookAccessor : FileBookAccessor {
             fileName = file.name,
             size = file.length(),
             lastModified = file.lastModified(),
-            storedRef = "file://" + file.absolutePath,
+            storedRef = nativeStoredLocalRef(file.absolutePath),
             archiveHasBookFile = ::archiveHasBookFile,
             parent = parent,
         )

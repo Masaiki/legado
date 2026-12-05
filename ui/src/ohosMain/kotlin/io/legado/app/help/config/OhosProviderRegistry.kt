@@ -13,6 +13,7 @@ import io.legado.app.help.storage.registerNativeBackupRestoreHook
 import io.legado.app.help.storage.registerOhosDataStorage
 import io.legado.app.help.book.registerNativeBookImageStorage
 import io.legado.app.help.book.registerNativeContentProcessorAccessor
+import io.legado.app.help.book.launchNativeLocalBookRefMigration
 import io.legado.app.help.book.registerOhosLocalBookLocator
 import io.legado.app.help.crash.OhosCrashHandler
 import io.legado.app.help.file.registerOhosAppFilesDir
@@ -390,4 +391,8 @@ fun registerOhosProviders() {
         runBlocking { Res.readBytes("drawable/image_cover_default.jpg") }
     }
     registerNativeWebServerPlatform()
+
+    // 本地书沙盒地址迁移 (绝对路径 → filesDir 下相对引用)。应用更新后 filesDir 可能变化,
+    // 老版本按绝对路径落库的本地书会打不开; 迁移幂等, 没有待迁移行时只是一次空查询。
+    launchNativeLocalBookRefMigration()
 }

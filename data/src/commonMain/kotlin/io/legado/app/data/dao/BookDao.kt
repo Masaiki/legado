@@ -92,6 +92,15 @@ interface BookDao {
     @Query("SELECT * FROM books WHERE bookUrl = :bookUrl")
     suspend fun getBook(bookUrl: String): Book?
 
+    /**
+     * 地址是本地文件路径 (而非应用目录下相对引用) 的书。
+     *
+     * 供 iOS/鸿蒙 的沙盒地址迁移 `migrateNativeLocalBookRefs` 取待迁移行:
+     * 容器路径随覆盖安装变化, 这些绝对地址升级后会失效。
+     */
+    @Query("SELECT * FROM books WHERE bookUrl LIKE 'file:%' OR bookUrl LIKE '/%'")
+    suspend fun localBooksWithPathRef(): List<Book>
+
     @Query("SELECT * FROM books WHERE name = :name and author = :author")
     suspend fun getBook(name: String, author: String): Book?
 

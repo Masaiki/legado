@@ -8,6 +8,7 @@ import io.legado.app.exception.DuplicateBookException
 import io.legado.app.exception.InvalidBooksDirException
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.file.AppFilesDirs
+import io.legado.app.help.file.nativeStoredLocalRef
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.fileBook.FileBook
 import io.legado.app.model.fileBook.FileBookProviders
@@ -396,10 +397,10 @@ object NativeImportBook {
     }
 
     /**
-     * 沙盒副本路径的落库书籍地址 (= `importLocalFile` 写入的 storedRef:
-     * `"file://" + File(路径).absolutePath`; 原生各访问器不覆写 normalizeBookRef, 经它不改变该字符串)。
+     * 沙盒副本路径的落库书籍地址 (= `importLocalFile` 写入的 storedRef: [nativeStoredLocalRef]
+     * 归一结果, 沙盒内为 `books/x.txt` 相对引用; 原生各访问器不覆写 normalizeBookRef, 经它不改变该字符串)。
      * 只对已存在的目标取: [File.absolutePath] 在文件不存在时回落原样路径, 与落库时的 realpath 形式不同。
      */
     private fun sandboxBookRef(dest: File): String =
-        FileBookProviders.get().normalizeBookRef("file://" + File(dest.path).absolutePath)
+        FileBookProviders.get().normalizeBookRef(nativeStoredLocalRef(File(dest.path).absolutePath))
 }

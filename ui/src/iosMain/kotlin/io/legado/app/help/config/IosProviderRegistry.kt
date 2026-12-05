@@ -9,6 +9,7 @@ import io.legado.app.help.book.registerNativeBookHelpAccessor
 import io.legado.app.help.book.registerNativeBookImageStorage
 import io.legado.app.help.book.registerNativeBookStorage
 import io.legado.app.help.storage.registerNativeDataStorage
+import io.legado.app.help.book.launchNativeLocalBookRefMigration
 import io.legado.app.help.book.registerIosLocalBookLocator
 import io.legado.app.help.book.registerNativeContentProcessorAccessor
 import io.legado.app.help.crash.CrashMarkerProviders
@@ -351,5 +352,10 @@ fun registerIosProviders() {
     // 取件本身在 IO 线程上跑 (见 IosShareInbox); 通道未生效时 (未签名产物拿不到
     // App Group entitlement, 容器取不到) 不抛不崩, 并在应用进入活动态后把原因与替代导入路径
     // 明确提示给用户一次 (见 IosShareInbox.notifyEntryUnavailable)。
+    // 本地书沙盒地址迁移 (绝对 file:// → filesDir 下相对引用)。iOS 数据容器 UUID 每次覆盖安装
+    // 都变, 老版本按绝对路径落库的本地书升级后打不开; 迁移幂等, 没有待迁移行时只是一次空查询。
+    // 置于取件之前: 取件会走导入链写新书, 迁移先把存量改完更干净。
+    launchNativeLocalBookRefMigration()
+
     IosShareInbox.deliverPending()
 }
