@@ -793,6 +793,7 @@ export class ReadAloudController {
     const currentSeg = plan.segments[this.segmentIndex]
     if (!currentSeg || currentSeg.segmentId !== ev.segmentId) return
 
+    const gen = this.generation
     const eventTime = this.now()
     const isLastSegmentInChapter = this.segmentIndex + 1 >= plan.segments.length
     const durChapterPos = completedSegmentToDurChapterPos(plan, this.segmentIndex)
@@ -808,21 +809,24 @@ export class ReadAloudController {
       approximate: plan.approximate,
     })
 
+    // A progress listener (e.g., end-of-chapter sleep timer) may have stopped or sought.
+    if (this.disposed || gen !== this.generation || this.status === 'idle') return
+
     if (!isLastSegmentInChapter) {
       this.segmentIndex++
       this.emitHighlight()
       const signal = this.sessionAbort?.signal ?? new AbortController().signal
-      void this.playCurrentSegment(this.generation, signal)
+      void this.playCurrentSegment(gen, signal)
       return
     }
 
     if (!this.settings.autoNext || !this.chapterLoader) {
-      this.finishAtBookEnd(plan.bookKey, plan.chapterIndex, durChapterPos, this.generation)
+      this.finishAtBookEnd(plan.bookKey, plan.chapterIndex, durChapterPos, gen)
       return
     }
 
     const signal = this.sessionAbort?.signal ?? new AbortController().signal
-    void this.advanceToNextChapter(plan.chapterIndex + 1, this.generation, signal)
+    void this.advanceToNextChapter(plan.chapterIndex + 1, gen, signal)
   }
 
   private onEngineError(engine: ReadAloudEngine, ev: EngineErrorEvent): void {
