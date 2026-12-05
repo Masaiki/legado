@@ -10,8 +10,8 @@
     :data-chapterpos="canSyncParagraphs ? offsetMap?.paragraphs[index]?.nativeStart : undefined"
     @pointerdown="onParaPointerDown($event, index)"
     @pointermove="onParaPointerMove($event)"
-    @pointerup="cancelParaLongPress"
-    @pointercancel="cancelParaLongPress"
+    @pointercancel="paraTap = null"
+    @click="onParaClick($event, index)"
   >
     <img
       class="full"
@@ -21,8 +21,9 @@
       loading="lazy"
     />
     <p v-else :style="{ fontFamily, fontSize }" v-html="replaceImage(para)" @error.capture="handleImgLoadError" />
+    <!-- 仅朗读状态下渲染：鼠标设备悬停时出现在正文栏外侧，触屏设备改用点段落弹出的浮层 -->
     <button
-      v-if="readAloudEnabled"
+      v-if="readAloudEnabled && readAloudMode"
       type="button"
       class="para-read-aloud-btn"
       aria-label="从该段开始朗读"
@@ -34,6 +35,16 @@
         <path stroke-linecap="round" stroke-linejoin="round" d="M3 18v-6a9 9 0 0 1 18 0v6" />
         <path stroke-linecap="round" stroke-linejoin="round" d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
       </svg>
+    </button>
+    <button
+      v-if="readAloudChip?.index === index"
+      type="button"
+      class="para-read-chip"
+      data-testid="para-read-chip"
+      :style="{ top: `${readAloudChip.top}px`, left: `${readAloudChip.left}px` }"
+      @click.stop="startFromChip(index)"
+    >
+      ▶ 从这段读
     </button>
   </div>
 </template>
@@ -62,7 +73,16 @@ const props = defineProps<{
   hasImageDecode?: boolean
   activeParagraphIndex?: number | null
   readAloudEnabled?: boolean
+  /** 朗读面板已打开或正在朗读：只有此时才提供"从某段开始读"的入口 */
+  readAloudMode?: boolean
 }>()
+
+watch(
+  () => props.readAloudMode,
+  mode => {
+    if (!mode) hideChip()
+  },
+)
 
 const imgPattern = /<img[^>]*src=['"]([^'"]*(?:['"][^>]+\})?)['"][^>]*>/g
 
@@ -172,36 +192,62 @@ const scrollToParagraphVisible = (paragraphIndex: number, bottomObstructionPx = 
   window.scrollBy({ top: delta, behavior: 'smooth' })
 }
 
-let longPressTimer: ReturnType<typeof setTimeout> | null = null
-let longPressOrigin: { x: number; y: number } | null = null
+// 触屏在朗读状态下点段落：弹出"从这段读"浮层（不占版面），并吞掉这次点击的翻页/工具栏切换
+const CHIP_AUTO_HIDE_MS = 4000
+const readAloudChip = ref<{ index: number; top: number; left: number } | null>(null)
+let paraTap: { index: number; x: number; y: number } | null = null
+let chipTimer: ReturnType<typeof setTimeout> | null = null
 
-const cancelParaLongPress = () => {
-  if (longPressTimer) {
-    clearTimeout(longPressTimer)
-    longPressTimer = null
-  }
-  longPressOrigin = null
+const hideChip = () => {
+  if (chipTimer) clearTimeout(chipTimer)
+  chipTimer = null
+  if (!readAloudChip.value) return
+  readAloudChip.value = null
+  window.removeEventListener('scroll', hideChip)
+  document.removeEventListener('pointerdown', onDocumentPointerDown, true)
+}
+
+// 捕获阶段先于浮层自身的点击：落在浮层上的按下不能收起浮层
+const onDocumentPointerDown = (event: PointerEvent) => {
+  if ((event.target as HTMLElement | null)?.closest?.('.para-read-chip')) return
+  hideChip()
 }
 
 const onParaPointerDown = (event: PointerEvent, index: number) => {
-  if (!props.readAloudEnabled || event.button !== 0) return
-  if ((event.target as HTMLElement)?.closest('.para-read-aloud-btn')) return
-  cancelParaLongPress()
-  longPressOrigin = { x: event.clientX, y: event.clientY }
-  longPressTimer = setTimeout(() => {
-    cancelParaLongPress()
-    emit('startReadAloudFromParagraph', props.chapterIndex, index)
-  }, 550)
+  paraTap = null
+  if (!props.readAloudEnabled || !props.readAloudMode || event.pointerType === 'mouse') return
+  if ((event.target as HTMLElement)?.closest('a, .para-read-aloud-btn, .para-read-chip')) return
+  paraTap = { index, x: event.clientX, y: event.clientY }
 }
 
 const onParaPointerMove = (event: PointerEvent) => {
-  if (!longPressOrigin) return
-  if (
-    Math.abs(event.clientX - longPressOrigin.x) > 8 ||
-    Math.abs(event.clientY - longPressOrigin.y) > 8
-  ) {
-    cancelParaLongPress()
+  if (paraTap && (Math.abs(event.clientX - paraTap.x) > 8 || Math.abs(event.clientY - paraTap.y) > 8)) {
+    paraTap = null
   }
+}
+
+const onParaClick = (event: MouseEvent, index: number) => {
+  const tap = paraTap
+  paraTap = null
+  if (!tap || tap.index !== index || !props.readAloudMode) return
+  event.stopPropagation()
+  hideChip()
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const halfChip = 56
+  readAloudChip.value = {
+    index,
+    top: tap.y - rect.top,
+    left: Math.min(Math.max(tap.x - rect.left, halfChip), Math.max(rect.width - halfChip, halfChip)),
+  }
+  window.addEventListener('scroll', hideChip, { passive: true })
+  // 下一次在浮层以外的按下（点别的段落、点空白）先收起浮层
+  document.addEventListener('pointerdown', onDocumentPointerDown, true)
+  chipTimer = setTimeout(hideChip, CHIP_AUTO_HIDE_MS)
+}
+
+const startFromChip = (index: number) => {
+  hideChip()
+  emit('startReadAloudFromParagraph', props.chapterIndex, index)
 }
 
 defineExpose({
@@ -234,7 +280,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  cancelParaLongPress()
+  hideChip()
   intersectionObserver?.disconnect()
   intersectionObserver = null
 })
@@ -243,8 +289,9 @@ onUnmounted(() => {
 <style lang="scss" scoped>
 .chapter-para {
   position: relative;
-  padding: 2px 28px 2px 10px;
-  margin-left: -10px;
+  /* 左右对称的内边距/负外边距只为朗读高亮留出底色边缘，不改变正文宽度 */
+  padding: 2px 10px;
+  margin: 0 -10px;
   border-radius: 6px;
   transition: background-color 0.2s ease;
 
@@ -282,6 +329,32 @@ onUnmounted(() => {
     opacity: 1;
     outline: 2px solid var(--web-primary, #409eff);
   }
+
+  /* 宽屏放进正文栏外侧的页边（.chapter 两侧 65px），不遮挡也不挤压正文 */
+  @media screen and (min-width: 777px) {
+    right: -34px;
+  }
+
+  /* 无悬停能力的触屏设备不显示：改用点段落弹出的浮层 */
+  @media (hover: none) {
+    display: none;
+  }
+}
+
+.para-read-chip {
+  position: absolute;
+  z-index: 5;
+  transform: translate(-50%, calc(-100% - 10px));
+  padding: 6px 14px;
+  border: none;
+  border-radius: 16px;
+  background: var(--web-primary, #409eff);
+  color: #fff;
+  font-size: 14px;
+  line-height: 20px;
+  white-space: nowrap;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
 }
 .title {
   margin-bottom: 57px;

@@ -166,6 +166,7 @@
                   : null
               "
               :readAloudEnabled="effectiveMode === 'text'"
+              :readAloudMode="readAloud.panelOpen.value || readAloud.isActive.value"
               @readedLengthChange="onReadedLengthChange"
               @startReadAloudFromParagraph="(cIdx, pIdx) => readAloud.playFromParagraph(pIdx, cIdx)"
               v-if="showContent"
@@ -468,7 +469,7 @@ const handleWrapperClick = (e: MouseEvent) => {
   const target = e.target as HTMLElement
   if (
     target.closest(
-      '.tool-bar, .read-bar, .web-dialog, .web-dialog-overlay, .catalog-dialog-mask, .comic-reader, .audio-reader, .video-reader, .read-aloud-panel, .para-read-aloud-btn'
+      '.tool-bar, .read-bar, .web-dialog, .web-dialog-overlay, .catalog-dialog-mask, .comic-reader, .audio-reader, .video-reader, .read-aloud-panel, .para-read-aloud-btn, .para-read-chip'
     )
   ) {
     return

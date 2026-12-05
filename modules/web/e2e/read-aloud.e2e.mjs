@@ -413,9 +413,15 @@ async function main() {
     })
     console.log(`[E2E] headless speechSynthesis voices count: ${headlessVoicesCount}`)
 
+    // Not in read-aloud mode: no per-paragraph entry and no reserved right gutter in the text column
+    assert.equal(await page.locator('.para-read-aloud-btn').count(), 0, 'No paragraph buttons before read-aloud mode')
+    const paraPadding = await page.$eval('[data-paragraph-index="0"]', (el) => getComputedStyle(el).paddingRight)
+    assert.equal(paraPadding, '10px', 'Paragraph must not reserve a 28px gutter for the read-aloud button')
+
     // Open panel -> MUST NOT auto-synthesize
     await page.click('[data-testid="read-aloud-entry"]')
     await page.waitForSelector('[data-testid="read-aloud-panel"]')
+    assert.ok(await page.locator('.para-read-aloud-btn').count() > 0, 'Paragraph buttons appear in read-aloud mode')
     assert.equal(mock.synthRequests.length, 0, 'Opening panel must not auto-synthesize')
 
     // Click play -> audio plays & paragraph 0 highlighted
@@ -644,6 +650,35 @@ async function main() {
     await page.reload({ waitUntil: 'networkidle' })
     await page.waitForSelector('[data-paragraph-index="0"]', { timeout: 10000 })
     assert.equal(consoleErrors.length, 0, `Unexpected page errors after reload: ${consoleErrors.join('; ')}`)
+
+    // Touch device: no hover buttons; in read-aloud mode tapping a paragraph shows a floating
+    // "从这段读" chip (overlay), and tapping the chip starts from that paragraph
+    const touchContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+    const touchPage = await touchContext.newPage()
+    touchPage.on('pageerror', (err) => consoleErrors.push(err.message))
+    await openReaderBook(touchPage, baseUrl, books[0], 0, 0)
+    await touchPage.waitForSelector('[data-paragraph-index="3"]')
+    await touchPage.locator('[data-paragraph-index="3"] p').tap()
+    await touchPage.waitForTimeout(200)
+    assert.equal(await touchPage.locator('[data-testid="para-read-chip"]').count(), 0, 'No chip outside read-aloud mode')
+    await touchPage.waitForSelector('[data-testid="read-aloud-entry"]')
+    await touchPage.locator('[data-testid="read-aloud-entry"]').tap()
+    await touchPage.waitForSelector('[data-testid="read-aloud-panel"]')
+    const hoverNone = await touchPage.evaluate(() => matchMedia('(hover: none)').matches)
+    if (hoverNone) {
+      const btnDisplay = await touchPage.$eval('[data-paragraph-index="3"] .para-read-aloud-btn', (el) => getComputedStyle(el).display)
+      assert.equal(btnDisplay, 'none', 'Hover-only paragraph buttons are hidden on touch devices')
+    }
+    await touchPage.locator('[data-paragraph-index="3"] p').tap()
+    await touchPage.waitForSelector('[data-testid="para-read-chip"]')
+    await touchPage.screenshot({ path: path.join(screenshotDir, 'mobile-touch-chip.png') })
+    await touchPage.locator('[data-testid="para-read-chip"]').tap()
+    await touchPage.waitForSelector('.chapter-para.is-read-aloud-active[data-paragraph-index="3"]')
+    assert.equal(await touchPage.locator('[data-testid="para-read-chip"]').count(), 0, 'Chip hides after starting')
+    await touchPage.screenshot({ path: path.join(screenshotDir, 'mobile-touch-chip-started.png') })
+    await touchPage.locator('[data-testid="ra-stop"]').tap()
+    await touchContext.close()
+    assert.equal(consoleErrors.length, 0, `Unexpected page errors in touch scenario: ${consoleErrors.join('; ')}`)
 
     console.log('[E2E] ALL SCENARIOS PASSED!')
     console.log(`[E2E] Screenshots saved to ${screenshotDir}`)
