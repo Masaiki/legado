@@ -10,6 +10,7 @@ import io.ktor.server.application.call
 import io.ktor.server.request.contentType
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondBytesWriter
@@ -21,15 +22,20 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.util.toMap
 import io.ktor.utils.io.charsets.Charsets
+import io.ktor.utils.io.readRemaining
 import io.ktor.utils.io.writeFully
 import io.legado.app.constant.AppLog
 import io.legado.app.utils.stackTraceStr
+import io.legado.app.web.api.TTS_BODY_LIMIT
 import io.legado.app.web.api.WebApi
+import io.legado.app.web.api.isTtsPath
 import io.legado.app.web.api.WebApiRequest
 import io.legado.app.web.api.WebApiResponse
 import io.legado.app.web.utils.AssetsWeb
 import io.legado.app.utils.File
 import io.legado.app.utils.systemCurrentTimeMillis
+import kotlinx.coroutines.CancellationException
+import kotlinx.io.readByteArray
 
 /**
  * Ktor HTTP routing 配置: ApplicationCall → [WebApiRequest] → [WebApi.handle] → [WebApiResponse] → 原生响应。
@@ -53,6 +59,10 @@ fun Application.configureHttpRouting(assetsWeb: AssetsWeb) {
                     ContentType.Text.Plain.withCharset(Charsets.UTF_8),
                     HttpStatusCode.Gone,
                 )
+                return@options
+            }
+            if (isTtsPath(path)) {
+                handleApiCall(call, assetsWeb)
                 return@options
             }
             val origin = call.request.headers["origin"]
@@ -84,7 +94,7 @@ private suspend fun handleApiCall(call: ApplicationCall, assetsWeb: AssetsWeb) {
 
         // CORS 头必须在 respond 之前写, 响应提交后追加无效。
         // mediaStream 已下线，刻意不附加 CORS，避免继续把它暴露为可用代理。
-        if (request.path != "/mediaStream") {
+        if (request.path != "/mediaStream" && !isTtsPath(request.path)) {
             call.response.headers.append("Access-Control-Allow-Methods", "GET, POST")
             call.response.headers.append("Access-Control-Allow-Origin", origin ?: "*")
         }
@@ -105,7 +115,8 @@ private suspend fun handleApiCall(call: ApplicationCall, assetsWeb: AssetsWeb) {
                 try {
                     call.respondBytesWriter(
                         contentType = ContentType.parse(apiResponse.contentType),
-                        status = HttpStatusCode.fromValue(apiResponse.statusCode)
+                        status = HttpStatusCode.fromValue(apiResponse.statusCode),
+                        contentLength = apiResponse.contentLength
                     ) {
                         val buffer = ByteArray(8192)
                         while (true) {
@@ -132,6 +143,8 @@ private suspend fun handleApiCall(call: ApplicationCall, assetsWeb: AssetsWeb) {
         if (request.path != "/mediaStream") {
             AppLog.putDebug("KtorHttp: ${request.method} - $uri - End($startAt)")
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         AppLog.putDebug(
             "KtorHttp: - $uri - Error End($startAt)\n$e\n${e.stackTraceStr}",
@@ -157,6 +170,20 @@ private suspend fun ApplicationCall.toWebApiRequest(): WebApiRequest {
     val headers = mutableMapOf<String, String>()
     request.headers.forEach { name, values ->
         headers[name.lowercase()] = values.firstOrNull() ?: ""
+    }
+
+    if (isTtsPath(path)) {
+        val postData = if (method == "POST" && path == "/synthesizeTts") {
+            try {
+                val bytes = receiveChannel().readRemaining(TTS_BODY_LIMIT + 1L).readByteArray()
+                bytes.takeIf { it.size <= TTS_BODY_LIMIT }?.decodeToString(throwOnInvalidSequence = true)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        return WebApiRequest(method, path, query, postData, origin = origin, headers = headers)
     }
 
     if (method == "POST") {

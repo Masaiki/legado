@@ -7,7 +7,10 @@ import io.legado.app.constant.AppLog
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.utils.stackTraceStr
 import io.legado.app.utils.toJsonElement
+import io.legado.app.web.api.TTS_BODY_LIMIT
+import io.legado.app.web.api.TtsError
 import io.legado.app.web.api.WebApi
+import io.legado.app.web.api.isTtsPath
 import io.legado.app.web.api.WebApiRequest
 import io.legado.app.web.api.WebApiResponse
 import io.legado.app.web.utils.AssetsWeb
@@ -51,14 +54,15 @@ class HttpServer(port: Int) : NanoWSD(port) {
         session.headers["content-type"] = ct.contentTypeHeader
         val uri = session.uri
         val origin = session.headers["origin"]
+        val tts = isTtsPath(uri)
 
         val startAt = System.currentTimeMillis()
-        if (uri != "/mediaStream") {
+        if (uri != "/mediaStream" && !tts) {
             AppLog.putDebug("$TAG: ${session.method.name} - $uri - ${session.queryParameterString} - Start($startAt)")
         }
 
         // OPTIONS 预检: mediaStream 已永久下线，固定 410；其余接口按原规则回 CORS
-        if (session.method == Method.OPTIONS) {
+        if (session.method == Method.OPTIONS && !tts) {
             if (uri == "/mediaStream") {
                 val response = newFixedLengthResponse(
                     goneStatus(),
@@ -79,7 +83,9 @@ class HttpServer(port: Int) : NanoWSD(port) {
         try {
             val files = HashMap<String, String>()
             val postData: String?
-            if (session.method == Method.POST) {
+            if (tts) {
+                postData = if (uri == "/synthesizeTts" && session.method == Method.POST) readTtsBody(session) else null
+            } else if (session.method == Method.POST) {
                 session.parseBody(files)
                 postData = files["postData"]
             } else {
@@ -134,7 +140,8 @@ class HttpServer(port: Int) : NanoWSD(port) {
                             streamResponse.addHeader(name, value)
                         }
                     }
-                    if (uri != "/mediaStream") {
+                    if (tts && apiResponse.statusCode >= 400) streamResponse.closeConnection(true)
+                    if (uri != "/mediaStream" && !tts) {
                         AppLog.putDebug("$TAG: ${session.method.name} - $uri - ${session.queryParameterString} - End($startAt)")
                     }
                     return streamResponse
@@ -165,23 +172,45 @@ class HttpServer(port: Int) : NanoWSD(port) {
                             pipe.source.buffer().inputStream()
                         )
                     } else {
-                        newFixedLengthResponse(returnData.toJsonString())
+                        if (tts) newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", returnData.toJsonString())
+                        else newFixedLengthResponse(returnData.toJsonString())
                     }
                 }
             }
-            response.addHeader("Access-Control-Allow-Methods", "GET, POST")
-            response.addHeader("Access-Control-Allow-Origin", origin)
-            if (uri != "/mediaStream") {
+            if (!tts) {
+                response.addHeader("Access-Control-Allow-Methods", "GET, POST")
+                response.addHeader("Access-Control-Allow-Origin", origin)
+            }
+            if (uri != "/mediaStream" && !tts) {
                 AppLog.putDebug("$TAG: ${session.method.name} - $uri - ${session.queryParameterString} - End($startAt)")
             }
             return response
         } catch (e: Exception) {
+            if (tts) {
+                val error = TtsError.INVALID_REQUEST.response()
+                return newFixedLengthResponse(Response.Status.BAD_REQUEST, error.contentType, error.inputStream,
+                    checkNotNull(error.contentLength)).apply { closeConnection(true) }
+            }
             AppLog.putDebug(
                 "$TAG: ${session.method.name} - $uri - ${session.queryParameterString} - Error End($startAt)\n$e\n${e.stackTraceStr}",
                 e
             )
             return newFixedLengthResponse(e.message)
         }
+    }
+
+    private fun readTtsBody(session: IHTTPSession): String? {
+        if (session.headers.containsKey("transfer-encoding")) return null
+        val length = session.headers["content-length"]?.toIntOrNull() ?: return null
+        if (length !in 1..TTS_BODY_LIMIT) return null
+        val bytes = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = session.inputStream.read(bytes, offset, length - offset)
+            if (read <= 0) return null
+            offset += read
+        }
+        return bytes.decodeToString(throwOnInvalidSequence = true)
     }
 
     companion object {

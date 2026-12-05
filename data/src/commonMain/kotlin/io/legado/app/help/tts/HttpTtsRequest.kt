@@ -4,6 +4,7 @@ import io.legado.app.constant.AppConst
 import io.legado.app.data.entities.HttpTTS
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.exception.RegexTimeoutException
+import io.legado.app.help.http.KmpHttpClient
 import io.legado.app.help.http.KmpProtocol
 import io.legado.app.help.http.KmpRequestBuilder
 import io.legado.app.help.http.KmpResponse
@@ -13,9 +14,11 @@ import io.legado.app.help.http.header
 import io.legado.app.help.http.toKmpMediaType
 import io.legado.app.help.tts.edge.BuiltInEdgeTts
 import io.legado.app.help.tts.edge.EdgeProtocol
+import io.legado.app.model.analyzeRule.AnalyzeUrlCore
 import io.legado.app.model.analyzeRule.AnalyzeUrlFactories
 import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.RuleRegexes
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.CoroutineContext
 
@@ -74,10 +77,7 @@ object HttpTtsRequest {
         var response = request.getResponseAwait()
         try {
             context.ensureActive()
-            config.loginCheckJs?.takeIf { it.isNotBlank() }?.let {
-                val checked = request.evalJS(it, response) as KmpResponse
-                response = checked
-            }
+            response = checkLogin(config, request, response)
             if (response.code !in 200..299) {
                 throw NoStackTraceException(
                     "TTS服务器返回 HTTP ${response.code}：${response.body.string().take(500)}",
@@ -95,6 +95,44 @@ object HttpTtsRequest {
             response.close()
             throw error
         }
+    }
+
+    /**
+     * Web uses the native rule and login flow with an isolated client for the main request.
+     * A pre-rendered static rule skips script evaluation and native login/cookie state.
+     */
+    suspend fun <T> audioResponse(
+        config: HttpTTS,
+        text: String,
+        speechRate: Int,
+        renderedRule: String?,
+        client: KmpHttpClient,
+        consume: (KmpResponse) -> T,
+    ): T {
+        val context = currentCoroutineContext()
+        val request = if (renderedRule == null) {
+            AnalyzeUrlFactories.create(
+                config.url, source = config, coroutineContext = context,
+                variables = speakVariables(text, speechRate),
+            )
+        } else AnalyzeUrlCore(renderedRule, source = config, hasLoginHeader = false, literalRequest = true)
+        return request.sourceResponseCall(client) { rawResponse ->
+            var response = rawResponse
+            try {
+                context.ensureActive()
+                if (renderedRule == null) response = checkLogin(config, request, rawResponse)
+                context.ensureActive()
+                consume(response)
+            } finally {
+                if (response.body !== rawResponse.body) rawResponse.close()
+                response.close()
+            }
+        }
+    }
+
+    private fun checkLogin(config: HttpTTS, request: AnalyzeUrlCore, response: KmpResponse): KmpResponse {
+        val script = config.loginCheckJs?.takeIf { it.isNotBlank() } ?: return response
+        return request.evalJS(script, response) as KmpResponse
     }
 
     /** Content-Type 校验结果 */

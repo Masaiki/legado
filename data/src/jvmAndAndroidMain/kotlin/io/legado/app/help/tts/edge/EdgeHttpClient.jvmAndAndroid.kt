@@ -8,7 +8,7 @@ internal actual fun createEdgeHttpClient(): HttpClient = HttpClient(OkHttp) {
     install(WebSockets)
 }
 
-private val upgradeStatus = Regex("Expected HTTP 101 response but was '([45][0-9]{2})\\b")
+private val upgradeStatus = Regex("Expected HTTP 101 response but was '([345][0-9]{2})\\b")
 
 internal actual fun classifyEdgePlatformError(error: Throwable): EdgeTtsException? =
     generateSequence(error) { it.cause }.take(6).firstNotNullOfOrNull {

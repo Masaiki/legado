@@ -17,6 +17,7 @@ import io.legado.app.utils.toInputStream
 object WebApi {
 
     suspend fun handle(request: WebApiRequest): WebApiResponse {
+        if (isTtsPath(request.path)) return webTtsApi.handle(request)
         if (request.path == "/mediaStream") {
             return mediaStreamGone(request.method)
         }

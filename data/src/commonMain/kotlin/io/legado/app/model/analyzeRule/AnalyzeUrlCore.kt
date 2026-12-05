@@ -100,7 +100,8 @@ open class AnalyzeUrlCore(
     /** 额外注入到 evalJS 作用域的键值对，例如 key、page */
     private val variables: Map<AppConst.JsVarName, Any>? = null,
     /** 同名参数共享的原始选择；非空时优先于 [selectedOptions] 的最终文本 */
-    private val optionSelections: Map<String, ExploreOptionSelection>? = null
+    private val optionSelections: Map<String, ExploreOptionSelection>? = null,
+    private val literalRequest: Boolean = false
 ) : JsExtensionsCommon {
 
     private var tmpUrl = rawUrl
@@ -148,7 +149,9 @@ open class AnalyzeUrlCore(
 
         // 添加 source 级别的请求头
         if (headerMapF.isNullOrEmpty()) {
-            val sourceHeaders = source?.getHeaderMap(hasLoginHeader, this::evalJS) ?: emptyMap()
+            val sourceHeaders = source?.getHeaderMap(hasLoginHeader) {
+                if (literalRequest) null else evalJS(it)
+            } ?: emptyMap()
             headerMap.putAll(sourceHeaders)
             headerMap.remove("proxy")?.let { proxy = it }
         } else {
@@ -169,6 +172,11 @@ open class AnalyzeUrlCore(
      */
     fun initUrl() {
         tmpUrl = rawUrl
+        if (literalRequest) {
+            ruleUrl = tmpUrl
+            analyzeUrl()
+            return
+        }
         //执行@js,<js></js>
         analyzeJs()
         ruleUrl = tmpUrl
@@ -266,7 +274,7 @@ open class AnalyzeUrlCore(
             }
             option?.let { opt ->
                 opt.headers?.forEach { (k, v) -> headerMap[k] = v.toString() }
-                opt.js?.let { jsStr -> evalJS(jsStr, url)?.toString()?.let { url = it } }
+                if (!literalRequest) opt.js?.let { jsStr -> evalJS(jsStr, url)?.toString()?.let { url = it } }
             }
         }
         urlNoQuery = url
@@ -458,22 +466,24 @@ open class AnalyzeUrlCore(
         withSourceOperationTimeout { sourceResponseCall { it } }
 
     /**
-     * 书源请求公共路径: 限流排队/setCookie/统一请求配置/saveCookie, 最终响应体由 [consume]
-     * 在回调内读取 (取消可中断), raw 响应本身不关闭交调用方。
+     * Consume in the call callback so coroutine cancellation can interrupt reading the response body.
+     * Web TTS supplies the main request client and owns retries. Literal rules skip native cookie state.
      */
-    private suspend fun <T> sourceResponseCall(consume: (KmpResponse) -> T): T =
-        concurrentRateLimiter.withLimit {
-            setCookie()
-            try {
-                getClient().newCallConsume(option?.retry ?: 0, {
-                    addHeaders(headerMap)
-                    tagKmp(String::class, rawUrl)
-                    configureRequest()
-                }, consume)
-            } finally {
-                saveCookie()
-            }
+    internal suspend fun <T> sourceResponseCall(
+        client: KmpHttpClient? = null,
+        consume: (KmpResponse) -> T,
+    ): T = concurrentRateLimiter.withLimit {
+        if (!literalRequest) setCookie()
+        try {
+            (client ?: getClient()).newCallConsume(if (client == null) option?.retry ?: 0 else 0, {
+                addHeaders(headerMap)
+                if (client == null) tagKmp(String::class, rawUrl)
+                configureRequest()
+            }, consume)
+        } finally {
+            if (!literalRequest) saveCookie()
         }
+    }
 
     /**
      * 一次书源操作的总剩余预算: 显式 callTimeout 在 1..timeLimit 内则保留,
