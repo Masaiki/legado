@@ -4,6 +4,7 @@ import io.legado.app.data.entities.Book
 import kotlin.concurrent.Volatile
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import io.legado.app.help.file.nativeResolveStoredRef
 import io.legado.app.utils.File
 import io.legado.app.utils.inputStream
 
@@ -126,11 +127,12 @@ open class NativeLocalBookLocator : LocalBookLocator {
     }
 
     /**
-     * 解析 bookUrl 为本地文件路径。
+     * 解析 bookUrl 为本地文件路径 (委托 [nativeResolveStoredRef], 缓存的是解析后的绝对路径)。
      *
+     * - `books/x.txt` (应用文件目录下相对引用, 导入新格式) → `{filesDir}/books/x.txt`
      * - `file:///var/mobile/.../book.txt` (iOS) 或 `file:///data/storage/.../book.txt` (鸿蒙)
-     *   → 剥离 file:// scheme 后的路径
-     * - `/var/mobile/.../book.txt` 或 `/data/storage/.../book.txt` → 直接当本地路径
+     *   → 剥离 file:// scheme 后的路径 (外部目录文件, 以及尚未迁移的旧数据)
+     * - `/var/mobile/.../book.txt` 或 `/data/storage/.../book.txt` → 直接当本地路径 (旧数据)
      * - `http(s)://...` → null (网络书源, 非本地)
      *
      * 与 jvmMain [JvmLocalBookLocator] 的 parseLocalPath 行为对齐, 但不依赖 java.net.URI:
@@ -138,24 +140,7 @@ open class NativeLocalBookLocator : LocalBookLocator {
      */
     private fun parseLocalPath(bookUrl: String): String? {
         return try {
-            when {
-                bookUrl.startsWith("file:") -> {
-                    // 剥离 "file://" 前缀, 保留路径部分 (与 java.net.URI.path 行为等价)
-                    // 形如 "file:///var/mobile/.../book.txt" -> "/var/mobile/.../book.txt"
-                    // 形如 "file://localhost/var/..." -> "/var/..." (省略 host 时)
-                    val afterScheme = bookUrl.substringAfter("file://")
-                    // 若有 host 段 (如 localhost), 第一个 / 之前是 host, 之后是 path
-                    val slashIdx = afterScheme.indexOf('/')
-                    if (slashIdx > 0) afterScheme.substring(slashIdx) else afterScheme
-                }
-                bookUrl.startsWith("http:") || bookUrl.startsWith("https:") -> {
-                    null
-                }
-                else -> {
-                    // 直接当本地路径 (/var/mobile/... 或 /data/storage/... 或沙盒绝对路径)
-                    bookUrl
-                }
-            }
+            nativeResolveStoredRef(bookUrl)
         } catch (e: Exception) {
             null
         }
