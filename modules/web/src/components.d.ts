@@ -12,6 +12,7 @@ declare module 'vue' {
     BookItems: typeof import('./components/BookItems.vue')['default']
     ChapterContent: typeof import('./components/ChapterContent.vue')['default']
     ComicReader: typeof import('./components/ComicReader.vue')['default']
+    ReadAloudPanel: typeof import('./components/ReadAloudPanel.vue')['default']
     ReadSettings: typeof import('./components/ReadSettings.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

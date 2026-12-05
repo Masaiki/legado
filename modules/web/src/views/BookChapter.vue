@@ -39,6 +39,26 @@
           <div class="iconfont">&#58915;</div>
           <div class="icon-text">底部</div>
         </div>
+        <div
+          v-if="effectiveMode === 'text'"
+          class="tool-icon"
+          :class="{ 'is-read-aloud-on': readAloud.isActive.value }"
+          role="button"
+          tabindex="0"
+          aria-label="朗读"
+          title="朗读"
+          data-testid="read-aloud-entry"
+          @click.stop="readAloud.togglePanel()"
+          @keydown.enter.stop.prevent="readAloud.togglePanel()"
+        >
+          <div class="iconfont">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" width="16" height="16" style="vertical-align: middle;">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 18v-6a9 9 0 0 1 18 0v6" />
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+            </svg>
+          </div>
+          <div class="icon-text">朗读</div>
+        </div>
       </div>
     </div>
     <div class="read-bar" :style="rightBarTheme" @click.stop>
@@ -140,16 +160,78 @@
               :fontSize="fontSize"
               :fontFamily="fontFamily"
               :hasImageDecode="hasImageDecode"
+              :activeParagraphIndex="
+                readAloud.activeChapterIndex.value === data.index
+                  ? readAloud.activeParagraphIndex.value
+                  : null
+              "
+              :readAloudEnabled="effectiveMode === 'text'"
               @readedLengthChange="onReadedLengthChange"
+              @startReadAloudFromParagraph="(cIdx, pIdx) => readAloud.playFromParagraph(pIdx, cIdx)"
               v-if="showContent"
             />
           </div>
           <div class="loading" ref="loading"></div>
         </template>
 
-        <div class="bottom-bar" ref="bottom" :class="{ compact: effectiveMode !== 'text' }"></div>
+        <div
+          class="bottom-bar"
+          ref="bottom"
+          :class="{
+            compact: effectiveMode !== 'text',
+            'with-read-aloud-panel': effectiveMode === 'text' && readAloud.panelOpen.value,
+          }"
+          :style="bottomBarStyle"
+        ></div>
       </div>
     </div>
+
+    <read-aloud-panel
+      v-if="effectiveMode === 'text'"
+      :visible="readAloud.panelOpen.value"
+      :isNight="isNight"
+      :popupColor="popupColor"
+      :maxWidthPx="miniInterface ? undefined : store.config.readWidth"
+      :status="readAloud.status.value"
+      :needsUserAction="readAloud.snapshot.value.needsUserAction"
+      :error="readAloud.snapshot.value.error"
+      :settings="readAloud.settings.value"
+      :chapterTitle="currentChapterTitle"
+      :chapterIndex="readAloud.activeChapterIndex.value ?? chapterIndex"
+      :totalChapters="catalog.length"
+      :paragraphIndex="readAloud.activeParagraphIndex.value"
+      :followPausedByScroll="readAloud.followPausedByScroll.value"
+      :capabilitiesStatus="readAloud.capabilitiesStatus.value"
+      :capabilitiesError="readAloud.capabilitiesError.value"
+      :edgeAvailability="readAloud.edgeAvailability.value"
+      :httpAvailability="readAloud.httpAvailability.value"
+      :systemAvailable="readAloud.systemCapabilities.value.available"
+      :edgeVoices="readAloud.edgeVoices.value"
+      :httpSources="readAloud.httpSources.value"
+      :systemVoices="readAloud.systemVoices.value"
+      :systemLanguages="readAloud.systemLanguages.value"
+      :systemLangFilter="readAloud.systemLangFilter.value"
+      :filteredSystemVoices="readAloud.filteredSystemVoices.value"
+      :sleepTimerMode="readAloud.sleepTimerMode.value"
+      :sleepRemainingMs="readAloud.sleepRemainingMs.value"
+      :isPreviewing="readAloud.isPreviewing.value"
+      :previewError="readAloud.previewError.value"
+      @togglePlay="readAloud.togglePlayPause()"
+      @stop="readAloud.stop()"
+      @prev="readAloud.prevSegment()"
+      @next="readAloud.nextSegment()"
+      @retry="readAloud.retry()"
+      @toggleExpand="readAloud.toggleExpanded()"
+      @close="readAloud.closePanel()"
+      @resumeFollow="readAloud.resumeFollow()"
+      @selectEngine="readAloud.selectEngine($event)"
+      @updateSettings="readAloud.updateSettings($event)"
+      @updateSystemLangFilter="readAloud.systemLangFilter.value = $event"
+      @setSleepTimer="readAloud.setSleepTimer($event)"
+      @preview="readAloud.previewVoice()"
+      @stopPreview="readAloud.stopPreview()"
+      @heightChange="onReadAloudPanelHeightChange"
+    />
   </div>
 </template>
 
@@ -158,7 +240,10 @@ import jump from '@/plugins/jump'
 import settings from '@/config/themeConfig'
 import API from '@api'
 import type { BookContentOffsetMap } from '@/api/api'
+import { getBookContentWithOffsetMap } from '@/api/bookContent'
 import { useLoading } from '@/hooks/loading'
+import { useReadAloud } from '@/composables/useReadAloud'
+import type { LoadedChapterInput } from '@/readAloud'
 import { useThrottleFn } from '@vueuse/shared'
 import { isNullOrBlank } from '@/utils/utils'
 import { toast } from '@/utils/toast'
@@ -168,6 +253,7 @@ import AudioReader from '@/components/AudioReader.vue'
 import VideoReader from '@/components/VideoReader.vue'
 import ChapterContent from '@/components/ChapterContent.vue'
 import BookCatalogDialog from '@/components/BookCatalogDialog.vue'
+import ReadAloudPanel from '@/components/ReadAloudPanel.vue'
 
 const content = ref()
 const { isLoading, loadingWrapper } = useLoading(content, '正在获取信息')
@@ -185,8 +271,11 @@ const {
 const popCataVisible = ref(false)
 const readSettingsVisible = ref(false)
 
-const onSelectCatalogChapter = (index: number) => {
+const onSelectCatalogChapter = async (index: number) => {
   popCataVisible.value = false
+  if (readAloud.isActive.value) {
+    await readAloud.stop(true)
+  }
   navigateToChapter(index)
 }
 
@@ -243,6 +332,7 @@ const onScrollbarPointer = (event: PointerEvent) => {
 
 const allowUserScrollProgress = () => {
   if (store.progressOwner === 'scroll' && showContent.value) userScrolling.value = true
+  if (store.progressOwner === 'readAloud') readAloud.onUserScrollGesture()
 }
 
 const currentChapterItem = computed(() => {
@@ -380,7 +470,7 @@ const handleWrapperClick = (e: MouseEvent) => {
   const target = e.target as HTMLElement
   if (
     target.closest(
-      '.tool-bar, .read-bar, .web-dialog, .web-dialog-overlay, .comic-reader, .audio-reader, .video-reader'
+      '.tool-bar, .read-bar, .web-dialog, .web-dialog-overlay, .catalog-dialog-mask, .comic-reader, .audio-reader, .video-reader, .read-aloud-panel, .para-read-aloud-btn'
     )
   ) {
     return
@@ -449,6 +539,7 @@ const onResize = () => {
   store.setMiniInterface(window.innerWidth < 776)
   const width = store.config.readWidth
   checkPageWidth(width)
+  reensureActiveParagraphVisible()
 }
 const checkPageWidth = (readWidth: number) => {
   if (store.miniInterface) return
@@ -563,8 +654,11 @@ const getContent = (
   )
 }
 
-const reParseCurrentChapter = () => {
+const reParseCurrentChapter = async () => {
   if (catalog.value.length === 0) return
+  if (readAloud.isActive.value) {
+    await readAloud.stop(true)
+  }
   toast.info('正在刷新当前章节正文...')
   getContent(chapterIndex.value, true, 0, true)
 }
@@ -577,6 +671,152 @@ const toChapterPos = (pos: number) => {
       chapterRef.value[0].scrollToReadedLength(pos)
   })
 }
+
+const readAloudPanelHeight = ref(0)
+
+const bottomBarStyle = computed(() => {
+  if (effectiveMode.value === 'text' && readAloud.panelOpen.value && readAloudPanelHeight.value > 0) {
+    return { height: `${readAloudPanelHeight.value + 32}px` }
+  }
+  return undefined
+})
+
+const scrollToActiveReadAloudParagraph = (targetChapterIdx: number, paragraphIdx: number) => {
+  nextTick(() => {
+    const comp = Array.isArray(chapterRef.value)
+      ? chapterRef.value.find(
+          (c: { scrollToParagraphVisible?: (p: number, b: number) => void } | null, i: number) =>
+            chapterData.value[i]?.index === targetChapterIdx,
+        )
+      : chapterRef.value
+    const fallbackReserve = readAloud.settings.value.panel.expanded ? 360 : 112
+    const bottomReserve = readAloud.panelOpen.value
+      ? Math.max(32, (readAloudPanelHeight.value || fallbackReserve) + 16)
+      : 32
+    comp?.scrollToParagraphVisible?.(paragraphIdx, bottomReserve)
+  })
+}
+
+const reensureActiveParagraphVisible = () => {
+  if (
+    effectiveMode.value !== 'text' ||
+    !readAloud.settings.value.follow ||
+    readAloud.followPausedByScroll.value ||
+    readAloud.activeParagraphIndex.value === null
+  ) {
+    return
+  }
+  const targetChapterIdx = readAloud.activeChapterIndex.value ?? chapterIndex.value
+  scrollToActiveReadAloudParagraph(targetChapterIdx, readAloud.activeParagraphIndex.value)
+}
+
+const onReadAloudPanelHeightChange = (height: number) => {
+  readAloudPanelHeight.value = height
+  nextTick(() => {
+    reensureActiveParagraphVisible()
+  })
+}
+
+const loadChapterForReadAloud = async (
+  arrayIndex: number,
+  signal: AbortSignal,
+): Promise<LoadedChapterInput | null> => {
+  const chapItem = catalog.value[arrayIndex]
+  if (!chapItem) return null
+  const bookKey = store.readingBook.bookUrl
+  const existing = chapterData.value.find(c => c.index === arrayIndex)
+  if (existing) {
+    if (existing.offsetMap) {
+      return {
+        bookKey,
+        chapterIndex: arrayIndex,
+        offsetMap: existing.offsetMap,
+        title: existing.title,
+      }
+    }
+    return {
+      bookKey,
+      chapterIndex: arrayIndex,
+      contentRevision: `legacy-${arrayIndex}-${existing.content.length}`,
+      paragraphs: existing.content,
+      bodyOffset: 0,
+      title: existing.title,
+    }
+  }
+
+  const targetChapterIndex = chapItem.index ?? arrayIndex
+  const res = await getBookContentWithOffsetMap(
+    bookKey,
+    store.readingBook.origin,
+    targetChapterIndex,
+    { signal },
+  )
+  if (res.kind === 'offsetMap') {
+    return {
+      bookKey,
+      chapterIndex: arrayIndex,
+      offsetMap: res.data,
+      title: res.data.displayTitle || chapItem.title,
+    }
+  }
+  return {
+    bookKey,
+    chapterIndex: arrayIndex,
+    contentRevision: `legacy-${arrayIndex}-${res.content.length}`,
+    paragraphs: res.content.split(/\n+/),
+    bodyOffset: 0,
+    title: chapItem.title,
+  }
+}
+
+const syncDisplayedChapterForReadAloud = async (
+  arrayIndex: number,
+  loaded: LoadedChapterInput,
+) => {
+  const chapTitle = loaded.title || catalog.value[arrayIndex]?.title || ''
+  contentGeneration++
+  chapterIndex.value = arrayIndex
+  if ('offsetMap' in loaded) {
+    const content = loaded.offsetMap.content.split(/\n+/)
+    chapterData.value = [
+      {
+        index: arrayIndex,
+        content,
+        title: loaded.offsetMap.displayTitle || chapTitle,
+        rawContent: loaded.offsetMap.content,
+        offsetMap: loaded.offsetMap,
+      },
+    ]
+  } else {
+    chapterData.value = [
+      {
+        index: arrayIndex,
+        content: [...loaded.paragraphs],
+        title: chapTitle,
+        rawContent: loaded.paragraphs.join('\n'),
+      },
+    ]
+  }
+  store.setContentLoading(true)
+  noPoint.value = false
+  store.setShowContent(true)
+  await nextTick()
+  jump(top.value, { duration: 0 })
+}
+
+const readAloud = useReadAloud({
+  isTextMode: computed(() => effectiveMode.value === 'text'),
+  bookUrl: computed(() => store.readingBook.bookUrl),
+  bookName: computed(() => store.readingBook.name),
+  bookAuthor: computed(() => store.readingBook.author),
+  bookCoverUrl: computed(() => store.readingBook.coverUrl),
+  catalog,
+  currentChapterIndex: chapterIndex,
+  currentChapterPos: chapterPos,
+  loadChapterForReadAloud,
+  syncDisplayedChapter: syncDisplayedChapterForReadAloud,
+  scrollToParagraph: scrollToActiveReadAloudParagraph,
+})
 
 const onComicPageChange = (_cIndex: number, pageIndex: number) => {
   store.recordReadingProgress(chapterIndex.value, pageIndex)
@@ -605,7 +845,10 @@ watchEffect(() => {
   document.title = currentChapterTitle.value || document.title
 })
 
-const onPageHide = () => store.flushBookProgressBeacon()
+const onPageHide = () => {
+  readAloud.stopSyncForPageHide()
+  store.flushBookProgressBeacon()
+}
 const onVisibilityChange = () => {
   if (document.visibilityState === 'hidden') onPageHide()
   else void store.saveBookProgress()
@@ -629,9 +872,13 @@ const toPreChapter = () => {
 
 const progressReady = ref(false)
 let promptedConflict: typeof progressConflict.value
-watch([progressConflict, progressReady, () => store.progressOwner], async ([progress, ready, owner]) => {
-  if (!progress || progress === promptedConflict || !ready || owner !== 'scroll') return
+watch([progressConflict, progressReady], async ([progress, ready]) => {
+  if (!progress || progress === promptedConflict || !ready) return
   promptedConflict = progress
+  const wasReadAloudOwner = store.progressOwner === 'readAloud'
+  if (wasReadAloudOwner && readAloud.isPlayingOrBuffering.value) {
+    readAloud.pause()
+  }
   const decision = await msgbox.confirm('另一设备有新进度', '阅读进度', {
     confirmButtonText: '跳转',
     cancelButtonText: '暂留',
@@ -642,13 +889,57 @@ watch([progressConflict, progressReady, () => store.progressOwner], async ([prog
     toast.warning('当前目录找不到另一设备的章节')
     return
   }
-  if (store.progressOwner !== 'scroll') return
   store.acceptProgressConflict(progress, index)
+  if (wasReadAloudOwner) {
+    const loaded = await loadChapterForReadAloud(index, new AbortController().signal).catch(() => null)
+    if (!isComponentMounted) return
+    if (loaded) {
+      await syncDisplayedChapterForReadAloud(index, loaded)
+      store.setProgressOwner('readAloud')
+      await readAloud.controller.start(loaded, { startOffset: progress.durChapterPos })
+      return
+    }
+  }
   getContent(index, true, progress.durChapterPos)
 })
 
+const isEditableElement = (target: EventTarget | null): boolean => {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
 let canJump = true
 const handleKeyPress = (event: KeyboardEvent) => {
+  if (isEditableElement(event.target) || event.ctrlKey || event.metaKey || event.altKey) {
+    return
+  }
+  if (effectiveMode.value === 'text') {
+    if (event.key === 'r' || event.key === 'R') {
+      event.stopPropagation()
+      event.preventDefault()
+      readAloud.togglePanel()
+      return
+    }
+    if ((event.key === 'k' || event.key === 'K') && (readAloud.panelOpen.value || readAloud.isActive.value)) {
+      event.stopPropagation()
+      event.preventDefault()
+      void readAloud.togglePlayPause()
+      return
+    }
+    if (event.key === '[' && readAloud.isActive.value) {
+      event.stopPropagation()
+      event.preventDefault()
+      void readAloud.prevSegment()
+      return
+    }
+    if (event.key === ']' && readAloud.isActive.value) {
+      event.stopPropagation()
+      event.preventDefault()
+      void readAloud.nextSegment()
+      return
+    }
+  }
   if (!canJump) return
   switch (event.key) {
     case 'ArrowLeft':
@@ -955,6 +1246,7 @@ const addToBookShelfConfirm = async () => {
 }
 onBeforeRouteLeave(async () => {
   window.removeEventListener('keyup', handleKeyPress)
+  await readAloud.stop(true)
   await addToBookShelfConfirm()
 })
 </script>
@@ -1074,6 +1366,10 @@ onBeforeRouteLeave(async () => {
         &.compact {
           height: 16px;
         }
+
+        &.with-read-aloud-panel {
+          height: calc(140px + env(safe-area-inset-bottom, 0px));
+        }
       }
     }
   }
@@ -1104,6 +1400,9 @@ onBeforeRouteLeave(async () => {
       border: none !important;
     }
   }
+  .tool-icon.is-read-aloud-on {
+    color: var(--web-primary, #409eff);
+  }
 }
 
 .night {
@@ -1115,6 +1414,10 @@ onBeforeRouteLeave(async () => {
     border: 1px solid #444;
     margin-top: -1px;
     color: #666;
+
+    &.is-read-aloud-on {
+      color: var(--web-primary, #409eff);
+    }
 
     .icon-text {
       color: #666;
@@ -1148,6 +1451,9 @@ onBeforeRouteLeave(async () => {
 
         .tool-icon {
           border: none;
+          flex: 1;
+          min-width: 0;
+          width: auto;
         }
       }
     }
