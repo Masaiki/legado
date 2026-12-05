@@ -1,4 +1,9 @@
-import type { ChapterPlan, ParagraphGeometry, Segment } from './types'
+import type {
+  BookContentOffsetMap,
+  ChapterPlan,
+  ParagraphGeometry,
+  Segment,
+} from './types'
 
 export interface ChunkOptions {
   /** Minimum preferred sub-segment length (UTF-16) before using weaker splits. Default 100. */
@@ -9,16 +14,29 @@ export interface ChunkOptions {
   maxUtf16Length?: number
 }
 
-export interface BuildChapterSegmentsInput {
+export interface BuildSegmentsFromOffsetMapInput {
+  bookKey: string
+  chapterIndex: number
+  offsetMap: BookContentOffsetMap
+  /** Optional revision override; defaults to offsetMap.revision. */
+  contentRevision?: string
+  chunkOptions?: ChunkOptions
+}
+
+export interface BuildApproximateSegmentsInput {
   bookKey: string
   chapterIndex: number
   contentRevision: string
   /** Web paragraph array (typically rawContent.split(/\n+/)). */
   paragraphs: readonly string[]
-  /** Native offset of paragraph 0 char 0 (e.g. title.length + 1). Default 0. */
+  /** Native offset of paragraph 0 char 0 (e.g. displayTitle.length + 1). Default 0. */
   bodyOffset?: number
   chunkOptions?: ChunkOptions
 }
+
+export type BuildChapterSegmentsInput =
+  | BuildSegmentsFromOffsetMapInput
+  | BuildApproximateSegmentsInput
 
 export interface SegmentLocation {
   paragraphIndex: number
@@ -53,10 +71,12 @@ const INLINE_HTML_TAG_REGEX = /^<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^>]*)?\/?>/
 const HTML_ENTITY_REGEX = /^&(?:#x([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([a-zA-Z][a-zA-Z0-9]{1,15}));/
 
 const WHITESPACE_CHAR_REGEX = /[\t\n\v\f\r\x85\p{Z}]/u
+const WHITESPACE_RUN_REGEX = /[\t\n\v\f\r\x85\p{Z}]+/gu
+const IMAGE_PLACEHOLDER_CHAR_REGEX = /[\uFFFC\u25A9]/g
 const NOT_READ_ALOUD_REGEX =
   /^(?:(?!\p{Extended_Pictographic})[\t\n\v\f\r\x85\p{Z}\p{C}\p{P}\p{S}])+$/u
 
-const STRONG_BREAK_CHARS = new Set(['。', '！', '？', '!', '?', '…', '；', ';'])
+const STRONG_BREAK_CHARS = new Set(['\n', '。', '！', '？', '!', '?', '…', '；', ';'])
 const CLAUSE_BREAK_CHARS = new Set([
   '，',
   ',',
@@ -136,7 +156,7 @@ interface GraphemeSegmenterLike {
   segment(input: string): Iterable<{ segment: string; index: number }>
 }
 
-const IntlSegmenterCtor = (
+const IntlSegmenterCtor =
   typeof Intl !== 'undefined'
     ? (
         Intl as unknown as {
@@ -147,7 +167,6 @@ const IntlSegmenterCtor = (
         }
       ).Segmenter
     : undefined
-)
 
 const graphemeSegmenter: GraphemeSegmenterLike | null =
   typeof IntlSegmenterCtor === 'function'
@@ -167,7 +186,6 @@ function segmentGraphemes(text: string): GraphemeSlice[] {
     }
     return out
   }
-  // Fallback keeping surrogate pairs & combining marks intact
   const out: GraphemeSlice[] = []
   let i = 0
   while (i < text.length) {
@@ -194,8 +212,8 @@ function segmentGraphemes(text: string): GraphemeSlice[] {
 }
 
 /**
- * Computes native paragraph length matching ChapterContent.vue's calculateWordCount
- * (each <img> tag counts as 1 character).
+ * Computes approximate paragraph length matching ChapterContent.vue's calculateWordCount
+ * (each <img> tag counts as 1 character). Used only in approximate fallback mode.
  */
 export function calculateParagraphLength(rawParagraph: string): number {
   return rawParagraph.replace(IMG_TAG_REGEX, ' ').length
@@ -214,13 +232,9 @@ export function isNotReadAloudText(text: string): boolean {
 }
 
 interface CleanedParagraph {
-  /** Normalized text ready for speech (trimmed edges, collapsed internal spaces). */
   spokenText: string
-  /** For each UTF-16 index k in spokenText, start offset inside nativeStr (<img> as 1 char). */
   rawStartMap: number[]
-  /** For each UTF-16 index k in spokenText, exclusive end offset inside nativeStr. */
   rawEndMap: number[]
-  /** Length of nativeStr (<img> counted as 1 char). */
   nativeLength: number
 }
 
@@ -247,12 +261,9 @@ function decodeHtmlEntity(match: RegExpExecArray): string | null {
 }
 
 /**
- * Cleans HTML tags, <img> placeholders, and HTML entities from a raw Web paragraph while
- * maintaining an exact UTF-16 index mapping back to the native-coordinate paragraph string
- * (where each <img> is 1 char).
+ * Legacy fallback cleaner for raw Web HTML paragraphs (without offsetMap=v1).
  */
 export function cleanParagraphWithMapping(rawParagraph: string): CleanedParagraph {
-  // Step 1: Replace <img> tags with a single space placeholder so indices match native coordinates.
   const nativeStr = rawParagraph.replace(IMG_TAG_REGEX, ' ')
   const nativeLength = nativeStr.length
 
@@ -306,7 +317,6 @@ export function cleanParagraphWithMapping(rawParagraph: string): CleanedParagrap
     i += 1
   }
 
-  // Step 2: Collapse consecutive whitespace to a single ' ' and trim leading/trailing whitespace.
   const normChars: string[] = []
   const normStarts: number[] = []
   const normEnds: number[] = []
@@ -318,10 +328,7 @@ export function cleanParagraphWithMapping(rawParagraph: string): CleanedParagrap
   for (let k = 0; k < chars.length; k++) {
     const c = chars[k]
     if (WHITESPACE_CHAR_REGEX.test(c)) {
-      if (normChars.length === 0) {
-        // Leading whitespace: skip
-        continue
-      }
+      if (normChars.length === 0) continue
       if (!inSpace) {
         inSpace = true
         spaceStart = rawStarts[k]
@@ -348,7 +355,7 @@ export function cleanParagraphWithMapping(rawParagraph: string): CleanedParagrap
   }
 }
 
-interface TextSliceRange {
+export interface TextSliceRange {
   start: number
   end: number
 }
@@ -399,7 +406,11 @@ function pickCandidate(
   return bestInTarget ?? bestAboveTarget
 }
 
-function pickFallbackCandidate(candidates: number[], startOffset: number, minEnd: number): number | null {
+function pickFallbackCandidate(
+  candidates: number[],
+  startOffset: number,
+  minEnd: number,
+): number | null {
   let best: number | null = null
   for (const pos of candidates) {
     if (pos > startOffset && pos < minEnd) {
@@ -412,31 +423,46 @@ function pickFallbackCandidate(candidates: number[], startOffset: number, minEnd
 }
 
 /**
- * Splits normalized paragraph text along punctuation and grapheme boundaries without ever
- * breaking surrogate pairs, combining marks, or ZWJ emoji sequences.
+ * Splits paragraph text along punctuation, newlines, and grapheme boundaries without
+ * ever breaking surrogate pairs, combining marks, or ZWJ emoji sequences.
  */
 export function splitSpokenText(text: string, options?: ChunkOptions): TextSliceRange[] {
   const { minLength, targetLength, maxUtf16Length } = normalizeChunkOptions(options)
   if (!text) return []
-  if (text.length <= targetLength) {
-    return [{ start: 0, end: text.length }]
-  }
 
   const graphemes = segmentGraphemes(text)
+  if (graphemes.length === 0) return []
+
+  let trimFirstG = 0
+  while (trimFirstG < graphemes.length && WHITESPACE_CHAR_REGEX.test(graphemes[trimFirstG].text)) {
+    trimFirstG++
+  }
+  if (trimFirstG >= graphemes.length) return []
+
+  let trimEndPos = text.length
+  while (trimEndPos > graphemes[trimFirstG].start && WHITESPACE_CHAR_REGEX.test(text[trimEndPos - 1])) {
+    trimEndPos--
+  }
+
+  const trimmedLen = trimEndPos - graphemes[trimFirstG].start
+  if (trimmedLen <= targetLength) {
+    return [{ start: graphemes[trimFirstG].start, end: trimEndPos }]
+  }
+
   const slices: TextSliceRange[] = []
-  let gIdx = 0
+  let gIdx = trimFirstG
 
   while (gIdx < graphemes.length) {
-    // Skip leading whitespace at the start of the next slice
     while (gIdx < graphemes.length && WHITESPACE_CHAR_REGEX.test(graphemes[gIdx].text)) {
       gIdx++
     }
     if (gIdx >= graphemes.length) break
 
     const startOffset = graphemes[gIdx].start
-    const remaining = text.length - startOffset
+    const remaining = trimEndPos - startOffset
+    if (remaining <= 0) break
     if (remaining <= targetLength) {
-      let endOffset = text.length
+      let endOffset = trimEndPos
       while (endOffset > startOffset && WHITESPACE_CHAR_REGEX.test(text[endOffset - 1])) {
         endOffset--
       }
@@ -458,11 +484,19 @@ export function splitSpokenText(text: string, options?: ChunkOptions): TextSlice
 
     for (let k = gIdx; k < graphemes.length; k++) {
       const g = graphemes[k]
-      if (g.end > maxEnd) break
+      if (g.start >= trimEndPos || g.end > maxEnd) break
 
-      hardMaxCut = g.end
-      if (g.end <= targetEnd) {
-        hardTargetCut = g.end
+      const effectiveEnd = Math.min(g.end, trimEndPos)
+      hardMaxCut = effectiveEnd
+      if (effectiveEnd <= targetEnd) {
+        hardTargetCut = effectiveEnd
+      }
+
+      if (g.text === '\n') {
+        if (g.start > startOffset) {
+          tier1.push(g.start)
+        }
+        continue
       }
 
       if (WHITESPACE_CHAR_REGEX.test(g.text)) {
@@ -478,12 +512,12 @@ export function splitSpokenText(text: string, options?: ChunkOptions): TextSlice
         let attachIdx = k
         while (
           attachIdx + 1 < graphemes.length &&
-          graphemes[attachIdx + 1].end <= maxEnd &&
+          graphemes[attachIdx + 1].end <= Math.min(maxEnd, trimEndPos) &&
           TRAILING_ATTACH_CHARS.has(graphemes[attachIdx + 1].text)
         ) {
           attachIdx++
         }
-        const cutPos = graphemes[attachIdx].end
+        const cutPos = Math.min(trimEndPos, graphemes[attachIdx].end)
         if (isStrong) {
           tier1.push(cutPos)
         } else {
@@ -503,13 +537,11 @@ export function splitSpokenText(text: string, options?: ChunkOptions): TextSlice
       hardMaxCut ??
       graphemes[gIdx].end
 
-    // Advance gIdx to the first grapheme at or after chosenEnd
     let nextGIdx = gIdx
     while (nextGIdx < graphemes.length && graphemes[nextGIdx].end <= chosenEnd) {
       nextGIdx++
     }
     if (nextGIdx === gIdx) {
-      // Safety guard if a single grapheme cluster exceeded maxEnd
       chosenEnd = graphemes[gIdx].end
       nextGIdx = gIdx + 1
     }
@@ -528,10 +560,137 @@ export function splitSpokenText(text: string, options?: ChunkOptions): TextSlice
   return slices
 }
 
+function normalizeNativePlainSliceForSpeech(slice: string): string {
+  return slice
+    .replace(IMAGE_PLACEHOLDER_CHAR_REGEX, ' ')
+    .replace(WHITESPACE_RUN_REGEX, ' ')
+    .trim()
+}
+
 /**
- * Builds native-coordinate paragraph geometry and speakable segments for a Web chapter.
+ * Primary path (contract §2): builds segments and coordinates directly from server
+ * `getBookContent?offsetMap=v1` payload.
+ * - Reads `paragraphs[].text` directly as plain text (no HTML stripping/decoding).
+ * - When `paragraph.exact === true`, sub-segment char offset k maps to `nativeStart + k`.
+ * - When `paragraph.exact === false`, all segments of the paragraph clamp to `nativeStart`.
  */
-export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterPlan {
+export function buildChapterSegmentsFromOffsetMap(
+  input: BuildSegmentsFromOffsetMapInput,
+): ChapterPlan {
+  const { bookKey, chapterIndex, offsetMap, chunkOptions } = input
+  const contentRevision = input.contentRevision ?? offsetMap.revision
+  const geometries: ParagraphGeometry[] = []
+  const segments: Segment[] = []
+
+  let maxNativeEnd = Math.max(0, Math.floor(offsetMap.bodyOffset))
+
+  for (const para of offsetMap.paragraphs) {
+    const rawText = para.text ?? ''
+    const nativeStart = Math.max(0, Math.floor(para.nativeStart))
+    const nativeEnd = Math.max(nativeStart, Math.floor(para.nativeEnd))
+    if (nativeEnd > maxNativeEnd) {
+      maxNativeEnd = nativeEnd
+    }
+
+    const paraExact =
+      Boolean(para.exact) && nativeEnd - nativeStart === rawText.length
+
+    const normalizedFull = normalizeNativePlainSliceForSpeech(rawText)
+    if (!normalizedFull || isNotReadAloudText(normalizedFull)) {
+      geometries.push({
+        paragraphIndex: para.index,
+        rawText,
+        rawLength: rawText.length,
+        nativeStart,
+        nativeEnd,
+        startOffset: nativeStart,
+        endOffsetExclusive: nativeEnd,
+        exact: paraExact,
+        speakable: false,
+      })
+      continue
+    }
+
+    const rawSlices = splitSpokenText(rawText, chunkOptions)
+    const spokenSlices: Array<{ start: number; end: number; spokenText: string }> = []
+    for (const slice of rawSlices) {
+      const spokenText = normalizeNativePlainSliceForSpeech(
+        rawText.slice(slice.start, slice.end),
+      )
+      if (spokenText && !isNotReadAloudText(spokenText)) {
+        spokenSlices.push({ start: slice.start, end: slice.end, spokenText })
+      }
+    }
+
+    if (spokenSlices.length === 0) {
+      geometries.push({
+        paragraphIndex: para.index,
+        rawText,
+        rawLength: rawText.length,
+        nativeStart,
+        nativeEnd,
+        startOffset: nativeStart,
+        endOffsetExclusive: nativeEnd,
+        exact: paraExact,
+        speakable: false,
+      })
+      continue
+    }
+
+    geometries.push({
+      paragraphIndex: para.index,
+      rawText,
+      rawLength: rawText.length,
+      nativeStart,
+      nativeEnd,
+      startOffset: nativeStart,
+      endOffsetExclusive: nativeEnd,
+      exact: paraExact,
+      speakable: true,
+    })
+
+    const subCount = spokenSlices.length
+    for (let sIdx = 0; sIdx < subCount; sIdx++) {
+      const item = spokenSlices[sIdx]
+      const startOffset = paraExact ? nativeStart + item.start : nativeStart
+      const endOffsetExclusive = paraExact ? nativeStart + item.end : nativeEnd
+      segments.push({
+        bookKey,
+        chapterIndex,
+        contentRevision,
+        paragraphIndex: para.index,
+        subIndex: sIdx,
+        subCount,
+        startOffset,
+        endOffsetExclusive,
+        exact: paraExact,
+        spokenText: item.spokenText,
+        segmentId: `${bookKey}:${chapterIndex}:${contentRevision}:${para.index}:${sIdx}`,
+      })
+    }
+  }
+
+  return {
+    bookKey,
+    chapterIndex,
+    contentRevision,
+    mode: 'offsetMap',
+    approximate: false,
+    exact: Boolean(offsetMap.exact),
+    bodyOffset: Math.max(0, Math.floor(offsetMap.bodyOffset)),
+    chapterEndOffset: maxNativeEnd,
+    paragraphs: geometries,
+    segments,
+  }
+}
+
+/**
+ * Legacy fallback when `offsetMap=v1` is unavailable: marks plan `approximate: true`
+ * (`exact: false`) and restricts all progress offsets to chapter/paragraph starts only.
+ */
+export function buildApproximateChapterSegments(
+  input: BuildApproximateSegmentsInput,
+): ChapterPlan {
   const {
     bookKey,
     chapterIndex,
@@ -553,7 +712,7 @@ export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterP
     const rawLength = cleaned.nativeLength
     const paraStart = cursorOffset
     const paraEndExclusive = paraStart + rawLength
-    cursorOffset = paraEndExclusive + 1 // +1 for newline separator
+    cursorOffset = paraEndExclusive + 1
 
     const hasSpeakableText =
       cleaned.spokenText.length > 0 && !isNotReadAloudText(cleaned.spokenText)
@@ -563,8 +722,11 @@ export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterP
         paragraphIndex: pIdx,
         rawText,
         rawLength,
+        nativeStart: paraStart,
+        nativeEnd: paraEndExclusive,
         startOffset: paraStart,
         endOffsetExclusive: paraEndExclusive,
+        exact: false,
         speakable: false,
       })
       continue
@@ -581,8 +743,11 @@ export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterP
         paragraphIndex: pIdx,
         rawText,
         rawLength,
+        nativeStart: paraStart,
+        nativeEnd: paraEndExclusive,
         startOffset: paraStart,
         endOffsetExclusive: paraEndExclusive,
+        exact: false,
         speakable: false,
       })
       continue
@@ -592,17 +757,19 @@ export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterP
       paragraphIndex: pIdx,
       rawText,
       rawLength,
+      nativeStart: paraStart,
+      nativeEnd: paraEndExclusive,
       startOffset: paraStart,
       endOffsetExclusive: paraEndExclusive,
+      exact: false,
       speakable: true,
     })
 
+    // Approximate mode: never emit intra-paragraph offsets; restrict to paragraph start.
     const subCount = validSlices.length
     for (let sIdx = 0; sIdx < subCount; sIdx++) {
       const slice = validSlices[sIdx]
       const spokenText = cleaned.spokenText.slice(slice.start, slice.end)
-      const startOffset = paraStart + cleaned.rawStartMap[slice.start]
-      const endOffsetExclusive = paraStart + cleaned.rawEndMap[slice.end - 1]
       segments.push({
         bookKey,
         chapterIndex,
@@ -610,8 +777,9 @@ export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterP
         paragraphIndex: pIdx,
         subIndex: sIdx,
         subCount,
-        startOffset,
-        endOffsetExclusive,
+        startOffset: paraStart,
+        endOffsetExclusive: paraEndExclusive,
+        exact: false,
         spokenText,
         segmentId: `${bookKey}:${chapterIndex}:${contentRevision}:${pIdx}:${sIdx}`,
       })
@@ -622,6 +790,9 @@ export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterP
     bookKey,
     chapterIndex,
     contentRevision,
+    mode: 'approximate',
+    approximate: true,
+    exact: false,
     bodyOffset: normalizedBodyOffset,
     chapterEndOffset: cursorOffset,
     paragraphs: geometries,
@@ -629,26 +800,110 @@ export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterP
   }
 }
 
+export function buildChapterSegments(input: BuildChapterSegmentsInput): ChapterPlan {
+  if ('offsetMap' in input) {
+    return buildChapterSegmentsFromOffsetMap(input)
+  }
+  return buildApproximateChapterSegments(input)
+}
+
 /**
- * Locates the (paragraphIndex, segmentIndex, segment) corresponding to a native chapter offset.
- * - Offsets before the first speakable segment map to segment 0.
- * - Offsets at a paragraph's trailing newline (`para.endOffsetExclusive`) advance to the next
- *   speakable segment (matching ReadAloudPlanBuilder.kt).
- * - Offsets at or past the last speakable segment's end return `null` unless `clampToEnd` is true.
+ * Restores playback location from a native `durChapterPos`:
+ * - Finds the LAST paragraph with `nativeStart <= pos` (per contract §2).
+ * - When `para.exact` is true, maps intra-paragraph offset to the matching sub-segment.
+ * - When `para.exact` is false (or in approximate mode), maps to the paragraph's start segment.
+ * - Skips un-speakable paragraphs (`text: ""` / whitespace / punctuation) forward.
+ * - Returns `null` when `pos` is past the end of all speakable content unless `clampToEnd` is true.
  */
 export function locateSegmentByOffset(
   plan: ChapterPlan,
   offset: number,
   options: LocateOffsetOptions = {},
 ): SegmentLocation | null {
-  const { segments } = plan
+  const { segments, paragraphs } = plan
   if (segments.length === 0) return null
 
   const pos = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0
+  const lastSegIdx = segments.length - 1
+  const lastSeg = segments[lastSegIdx]
 
+  if (paragraphs.length === 0) {
+    return {
+      paragraphIndex: segments[0].paragraphIndex,
+      segmentIndex: 0,
+      segment: segments[0],
+    }
+  }
+
+  let matchedParaPos = -1
+  for (let i = 0; i < paragraphs.length; i++) {
+    if (paragraphs[i].nativeStart <= pos) {
+      matchedParaPos = i
+    }
+  }
+
+  // Before the first paragraph (e.g. title offset): start from the first speakable segment.
+  if (matchedParaPos === -1) {
+    return {
+      paragraphIndex: segments[0].paragraphIndex,
+      segmentIndex: 0,
+      segment: segments[0],
+    }
+  }
+
+  const matchedPara = paragraphs[matchedParaPos]
+  const lastSpeakableParaIndex = lastSeg.paragraphIndex
+  const lastSpeakablePara = paragraphs.find(
+    (p) => p.paragraphIndex === lastSpeakableParaIndex,
+  )
+
+  if (
+    lastSpeakablePara &&
+    (matchedPara.paragraphIndex > lastSpeakableParaIndex ||
+      (matchedPara.paragraphIndex === lastSpeakableParaIndex &&
+        pos >= lastSpeakablePara.nativeEnd &&
+        pos > lastSpeakablePara.nativeStart))
+  ) {
+    if (options.clampToEnd) {
+      return {
+        paragraphIndex: lastSeg.paragraphIndex,
+        segmentIndex: lastSegIdx,
+        segment: lastSeg,
+      }
+    }
+    return null
+  }
+
+  if (matchedPara.speakable) {
+    if (matchedPara.exact) {
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]
+        if (seg.paragraphIndex === matchedPara.paragraphIndex && pos < seg.endOffsetExclusive) {
+          return {
+            paragraphIndex: seg.paragraphIndex,
+            segmentIndex: i,
+            segment: seg,
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]
+        if (seg.paragraphIndex === matchedPara.paragraphIndex) {
+          return {
+            paragraphIndex: seg.paragraphIndex,
+            segmentIndex: i,
+            segment: seg,
+          }
+        }
+      }
+    }
+  }
+
+  // Advance to the next speakable paragraph after matchedPara.
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]
-    if (pos < seg.endOffsetExclusive) {
+    if (seg.paragraphIndex > matchedPara.paragraphIndex) {
       return {
         paragraphIndex: seg.paragraphIndex,
         segmentIndex: i,
@@ -658,14 +913,12 @@ export function locateSegmentByOffset(
   }
 
   if (options.clampToEnd) {
-    const last = segments[segments.length - 1]
     return {
-      paragraphIndex: last.paragraphIndex,
-      segmentIndex: segments.length - 1,
-      segment: last,
+      paragraphIndex: lastSeg.paragraphIndex,
+      segmentIndex: lastSegIdx,
+      segment: lastSeg,
     }
   }
-
   return null
 }
 
@@ -692,18 +945,28 @@ export function locateSegmentByParagraph(
 }
 
 /**
- * Computes the `durChapterPos` to persist after `completedSegmentIndex` has genuinely finished
- * playing: returns the start offset of the next speakable segment in the chapter, or
- * `plan.chapterEndOffset` when the last speakable segment of the chapter has finished.
+ * Computes `durChapterPos` after `completedSegmentIndex` finishes playing:
+ * - Advances to `nextSegment.startOffset` (already exact `nativeStart + k` when exact,
+ *   or `nativeStart` when non-exact/approximate).
+ * - At chapter end: returns `plan.chapterEndOffset` when exact, or the last paragraph's
+ *   `nativeStart` when non-exact/approximate (never writing an unverified offset).
  */
 export function completedSegmentToDurChapterPos(
   plan: ChapterPlan,
   completedSegmentIndex: number,
 ): number {
-  if (plan.segments.length === 0) return plan.chapterEndOffset
-  if (completedSegmentIndex < 0) return plan.segments[0].startOffset
+  if (plan.segments.length === 0) {
+    return plan.exact && !plan.approximate ? plan.chapterEndOffset : plan.bodyOffset
+  }
+  if (completedSegmentIndex < 0) {
+    return plan.segments[0].startOffset
+  }
   if (completedSegmentIndex + 1 < plan.segments.length) {
     return plan.segments[completedSegmentIndex + 1].startOffset
   }
-  return plan.chapterEndOffset
+  const lastSeg = plan.segments[plan.segments.length - 1]
+  if (lastSeg.exact && plan.exact && !plan.approximate) {
+    return plan.chapterEndOffset
+  }
+  return lastSeg.startOffset
 }

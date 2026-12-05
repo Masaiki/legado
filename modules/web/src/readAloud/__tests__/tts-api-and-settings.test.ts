@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import ajax from '@/api/axios'
+import { getBookContentWithOffsetMap } from '@/api/bookContent'
 import {
   getHttpTtsSources,
   getTtsCapabilities,
@@ -155,6 +156,54 @@ describe('src/api/tts', () => {
         { baseURL: 'http://localhost:8080', fetchImpl: html200Fetch as unknown as typeof fetch },
       ),
     ).rejects.toMatchObject({ code: 'UNSUPPORTED_AUDIO' })
+  })
+})
+
+describe('src/api/bookContent getBookContentWithOffsetMap', () => {
+  it('parses offsetMap=v1 payload and gracefully degrades when server returns legacy string', async () => {
+    const v1Fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      expect(url).toContain('offsetMap=v1')
+      return new Response(
+        JSON.stringify({
+          isSuccess: true,
+          data: {
+            offsetVersion: 1,
+            content: '第一段',
+            displayTitle: '第一章',
+            bodyOffset: 4,
+            revision: 'abcdef0123456789',
+            exact: true,
+            paragraphs: [
+              { index: 0, text: '第一段', nativeStart: 4, nativeEnd: 7, exact: true },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+
+    const v1Res = await getBookContentWithOffsetMap('https://book/1', 'src', 0, {
+      baseURL: 'http://localhost:8080',
+      fetchImpl: v1Fetch as unknown as typeof fetch,
+    })
+    expect(v1Res.kind).toBe('offsetMap')
+    if (v1Res.kind === 'offsetMap') {
+      expect(v1Res.data.paragraphs[0].nativeStart).toBe(4)
+    }
+
+    const legacyFetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({ isSuccess: true, data: '旧版正文\n第二段' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+
+    const legacyRes = await getBookContentWithOffsetMap('https://book/1', undefined, 0, {
+      baseURL: 'http://localhost:8080',
+      fetchImpl: legacyFetch as unknown as typeof fetch,
+    })
+    expect(legacyRes).toEqual({ kind: 'legacy', content: '旧版正文\n第二段' })
   })
 })
 

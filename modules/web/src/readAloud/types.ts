@@ -20,15 +20,44 @@ export interface ReadAloudSettings {
   panel: ReadAloudPanelPreferences
 }
 
+export interface OffsetMapParagraph {
+  /** Web paragraph index (`content.split(/\n+/)`, including image paragraphs). */
+  index: number
+  /** Native plain text for this Web paragraph (image = 1 placeholder char, <br> = \n, "" if absent). */
+  text: string
+  /** Native inclusive start offset (UTF-16, 0-based). */
+  nativeStart: number
+  /** Native exclusive end offset (UTF-16). */
+  nativeEnd: number
+  /** True iff char k inside text maps 1:1 to nativeStart + k. */
+  exact: boolean
+}
+
+export interface BookContentOffsetMap {
+  offsetVersion: 1
+  content: string
+  displayTitle: string
+  bodyOffset: number
+  revision: string
+  exact: boolean
+  paragraphs: OffsetMapParagraph[]
+}
+
 export interface ParagraphGeometry {
   paragraphIndex: number
   rawText: string
-  /** Length in native coordinates (each <img> counts as 1 char). */
+  /** Length in native coordinates (when approximate, each <img> counts as 1 char). */
   rawLength: number
-  /** Native inclusive start offset (bodyOffset + sum_{j<i}(len_j + 1)). */
+  /** Native inclusive start offset. */
+  nativeStart: number
+  /** Native exclusive end offset. */
+  nativeEnd: number
+  /** Alias matching nativeStart for downstream consumers. */
   startOffset: number
-  /** Native exclusive end offset (startOffset + rawLength). */
+  /** Alias matching nativeEnd for downstream consumers. */
   endOffsetExclusive: number
+  /** Whether intra-paragraph offsets (nativeStart + k) are exact. */
+  exact: boolean
   /** Whether this paragraph produced at least one spoken segment. */
   speakable: boolean
 }
@@ -42,6 +71,8 @@ export interface Segment {
   subCount: number
   startOffset: number
   endOffsetExclusive: number
+  /** Whether startOffset/endOffsetExclusive represent exact character coordinates. */
+  exact: boolean
   spokenText: string
   segmentId: string
 }
@@ -50,8 +81,12 @@ export interface ChapterPlan {
   bookKey: string
   chapterIndex: number
   contentRevision: string
+  /** 'offsetMap' uses server getBookContent?offsetMap=v1; 'approximate' is legacy fallback. */
+  mode: 'offsetMap' | 'approximate'
+  approximate: boolean
+  exact: boolean
   bodyOffset: number
-  /** End boundary after last paragraph's trailing newline (or bodyOffset when empty). */
+  /** End boundary of the chapter in native coordinates. */
   chapterEndOffset: number
   paragraphs: ParagraphGeometry[]
   segments: Segment[]
@@ -167,6 +202,8 @@ export interface ReadAloudCursor {
   paragraphIndex: number
   segmentIndex: number
   segmentId: string | null
+  exact: boolean
+  approximate: boolean
 }
 
 export interface ReadAloudHighlightEvent {
@@ -177,6 +214,7 @@ export interface ReadAloudHighlightEvent {
   segmentId: string
   startOffset: number
   endOffsetExclusive: number
+  exact: boolean
 }
 
 export interface ReadAloudProgressEvent {
@@ -185,16 +223,26 @@ export interface ReadAloudProgressEvent {
   durChapterPos: number
   eventTime: number
   reason: 'segment_completed' | 'chapter_completed' | 'paused' | 'stopped' | 'seek'
+  exact: boolean
+  approximate: boolean
 }
 
-export interface LoadedChapterInput {
-  bookKey: string
-  chapterIndex: number
-  contentRevision: string
-  paragraphs: string[]
-  bodyOffset: number
-  title?: string
-}
+export type LoadedChapterInput =
+  | {
+      bookKey: string
+      chapterIndex: number
+      offsetMap: BookContentOffsetMap
+      contentRevision?: string
+      title?: string
+    }
+  | {
+      bookKey: string
+      chapterIndex: number
+      contentRevision: string
+      paragraphs: string[]
+      bodyOffset?: number
+      title?: string
+    }
 
 export type ChapterLoader = (
   chapterIndex: number,

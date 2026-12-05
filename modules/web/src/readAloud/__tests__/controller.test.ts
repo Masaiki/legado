@@ -104,12 +104,32 @@ function makeChapter(
   bookKey = 'book-1',
   bodyOffset = 0,
 ): LoadedChapterInput {
+  let cursor = bodyOffset
+  const mapped = paragraphs.map((text, index) => {
+    const nativeStart = cursor
+    const nativeEnd = nativeStart + text.length
+    cursor = nativeEnd + 1
+    return {
+      index,
+      text,
+      nativeStart,
+      nativeEnd,
+      exact: true,
+    }
+  })
+
   return {
     bookKey,
     chapterIndex,
-    contentRevision: `rev-${bookKey}-${chapterIndex}`,
-    paragraphs,
-    bodyOffset,
+    offsetMap: {
+      offsetVersion: 1,
+      content: paragraphs.join('\n'),
+      displayTitle: '',
+      bodyOffset,
+      revision: `rev-${bookKey}-${chapterIndex}`,
+      exact: true,
+      paragraphs: mapped,
+    },
   }
 }
 
@@ -153,6 +173,8 @@ describe('ReadAloudController state machine', () => {
       durChapterPos: 5, // start of '第二段。' ("第一段。" len 4 + \n 1 = 5)
       eventTime: 2000,
       reason: 'segment_completed',
+      exact: true,
+      approximate: false,
     })
     expect(controller.getSnapshot().highlight?.paragraphIndex).toBe(1)
 
@@ -166,6 +188,8 @@ describe('ReadAloudController state machine', () => {
       durChapterPos: 5,
       eventTime: 3000,
       reason: 'paused',
+      exact: true,
+      approximate: false,
     })
 
     // Repeated pause is a no-op
@@ -192,6 +216,8 @@ describe('ReadAloudController state machine', () => {
       durChapterPos: 5,
       eventTime: 5000,
       reason: 'stopped',
+      exact: true,
+      approximate: false,
     })
 
     // Repeated stop is a no-op
@@ -461,6 +487,57 @@ describe('ReadAloudController state machine', () => {
     expect(controller.getSnapshot().cursor?.chapterIndex).toBe(0)
     expect(controller.getSnapshot().cursor?.paragraphIndex).toBe(1)
 
+    controller.dispose()
+  })
+
+  it('propagates non-exact / approximate flags and keeps durChapterPos at paragraph nativeStart', async () => {
+    const net = new FakeEngine('network')
+    const sys = new FakeEngine('system')
+    const controller = new ReadAloudController({
+      settings: { ...createDefaultReadAloudSettings(), engine: 'edge', autoNext: false },
+      networkEngine: net,
+      systemEngine: sys,
+    })
+
+    const progressEvents: ReadAloudProgressEvent[] = []
+    controller.on('progress', (e) => progressEvents.push(e))
+
+    const longText = '非精确长句。'.repeat(60)
+    await controller.start({
+      bookKey: 'book-inexact',
+      chapterIndex: 0,
+      offsetMap: {
+        offsetVersion: 1,
+        content: longText,
+        displayTitle: '标题',
+        bodyOffset: 3,
+        revision: 'rev-inexact',
+        exact: false,
+        paragraphs: [
+          {
+            index: 0,
+            text: longText,
+            nativeStart: 100,
+            nativeEnd: 100 + longText.length,
+            exact: false,
+          },
+        ],
+      },
+    })
+
+    expect(net.playCalls.length).toBe(1)
+    expect(controller.getSnapshot().cursor?.exact).toBe(false)
+    expect(controller.getSnapshot().cursor?.durChapterPos).toBe(100)
+
+    // Complete first sub-segment: durChapterPos stays at 100 (nativeStart)
+    net.emit('ended', {
+      segmentId: net.playCalls[0].segment.segmentId,
+      generation: net.playCalls[0].generation,
+    })
+    await Promise.resolve()
+
+    expect(progressEvents[0].durChapterPos).toBe(100)
+    expect(progressEvents[0].exact).toBe(false)
     controller.dispose()
   })
 })

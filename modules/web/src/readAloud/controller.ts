@@ -114,6 +114,24 @@ function isAbortError(err: unknown): boolean {
   )
 }
 
+function buildPlanFromLoadedChapter(chapter: LoadedChapterInput): ChapterPlan {
+  if ('offsetMap' in chapter) {
+    return buildChapterSegments({
+      bookKey: chapter.bookKey,
+      chapterIndex: chapter.chapterIndex,
+      offsetMap: chapter.offsetMap,
+      contentRevision: chapter.contentRevision,
+    })
+  }
+  return buildChapterSegments({
+    bookKey: chapter.bookKey,
+    chapterIndex: chapter.chapterIndex,
+    contentRevision: chapter.contentRevision,
+    paragraphs: chapter.paragraphs,
+    bodyOffset: chapter.bodyOffset,
+  })
+}
+
 export class ReadAloudController {
   private readonly systemEngine: ReadAloudEngine
   private readonly networkEngine: ReadAloudEngine
@@ -233,13 +251,7 @@ export class ReadAloudController {
     this.pausedDuringActivePlayback = false
     this.emitSnapshot()
 
-    const plan = buildChapterSegments({
-      bookKey: chapter.bookKey,
-      chapterIndex: chapter.chapterIndex,
-      contentRevision: chapter.contentRevision,
-      paragraphs: chapter.paragraphs,
-      bodyOffset: chapter.bodyOffset,
-    })
+    const plan = buildPlanFromLoadedChapter(chapter)
 
     const located =
       options.paragraphIndex !== undefined
@@ -437,6 +449,8 @@ export class ReadAloudController {
       durChapterPos: plan.segments[targetIdx].startOffset,
       eventTime,
       reason: 'seek',
+      exact: plan.segments[targetIdx].exact,
+      approximate: plan.approximate,
     })
     this.emitHighlight()
     this.emitSnapshot()
@@ -465,11 +479,12 @@ export class ReadAloudController {
       return
     }
     const plan = this.activePlan
+    const endPos = completedSegmentToDurChapterPos(plan, plan.segments.length - 1)
     if (this.settings.autoNext && this.chapterLoader) {
       const gen = this.beginNewGeneration(/* clearCache */ false)
       const signal = this.sessionAbort!.signal
       this.activePlan = plan
-      this.lastConfirmedPos = plan.chapterEndOffset
+      this.lastConfirmedPos = endPos
       this.status = 'preparing'
       this.pauseReason = null
       this.error = null
@@ -477,7 +492,7 @@ export class ReadAloudController {
       await this.advanceToNextChapter(plan.chapterIndex + 1, gen, signal)
     } else {
       const gen = this.beginNewGeneration(/* clearCache */ false)
-      this.finishAtBookEnd(plan.bookKey, plan.chapterIndex, plan.chapterEndOffset, gen)
+      this.finishAtBookEnd(plan.bookKey, plan.chapterIndex, endPos, gen)
     }
   }
 
@@ -519,13 +534,7 @@ export class ReadAloudController {
         }
         if (this.disposed || gen !== this.generation || signal.aborted) return
         if (!loaded) break
-        const prevPlan = buildChapterSegments({
-          bookKey: loaded.bookKey,
-          chapterIndex: loaded.chapterIndex,
-          contentRevision: loaded.contentRevision,
-          paragraphs: loaded.paragraphs,
-          bodyOffset: loaded.bodyOffset,
-        })
+        const prevPlan = buildPlanFromLoadedChapter(loaded)
         if (prevPlan.segments.length > 0) {
           const lastIdx = prevPlan.segments.length - 1
           this.activePlan = prevPlan
@@ -538,6 +547,8 @@ export class ReadAloudController {
             durChapterPos: prevPlan.segments[lastIdx].startOffset,
             eventTime,
             reason: 'seek',
+            exact: prevPlan.segments[lastIdx].exact,
+            approximate: prevPlan.approximate,
           })
           this.emitHighlight()
           this.emitSnapshot()
@@ -749,13 +760,7 @@ export class ReadAloudController {
         }
         if (this.disposed || gen !== this.generation || signal.aborted || !loaded) return
         if (loaded.bookKey !== bookKey) return
-        const nextPlan = buildChapterSegments({
-          bookKey: loaded.bookKey,
-          chapterIndex: loaded.chapterIndex,
-          contentRevision: loaded.contentRevision,
-          paragraphs: loaded.paragraphs,
-          bodyOffset: loaded.bodyOffset,
-        })
+        const nextPlan = buildPlanFromLoadedChapter(loaded)
         this.speculativeChapter = {
           bookKey,
           chapterIndex: nextIndex,
@@ -799,6 +804,8 @@ export class ReadAloudController {
       durChapterPos,
       eventTime,
       reason: isLastSegmentInChapter ? 'chapter_completed' : 'segment_completed',
+      exact: currentSeg.exact && plan.exact,
+      approximate: plan.approximate,
     })
 
     if (!isLastSegmentInChapter) {
@@ -918,13 +925,7 @@ export class ReadAloudController {
           return
         }
 
-        plan = buildChapterSegments({
-          bookKey: loaded.bookKey,
-          chapterIndex: loaded.chapterIndex,
-          contentRevision: loaded.contentRevision,
-          paragraphs: loaded.paragraphs,
-          bodyOffset: loaded.bodyOffset,
-        })
+        plan = buildPlanFromLoadedChapter(loaded)
       }
 
       if (plan.segments.length === 0) {
@@ -1016,6 +1017,8 @@ export class ReadAloudController {
         paragraphIndex: 0,
         segmentIndex: 0,
         segmentId: null,
+        exact: this.activePlan ? this.activePlan.exact : false,
+        approximate: this.activePlan ? this.activePlan.approximate : false,
       }
     }
     if (!this.activePlan) return null
@@ -1034,6 +1037,8 @@ export class ReadAloudController {
       paragraphIndex: seg ? seg.paragraphIndex : 0,
       segmentIndex: this.segmentIndex,
       segmentId: seg ? seg.segmentId : null,
+      exact: seg ? seg.exact : this.activePlan.exact,
+      approximate: this.activePlan.approximate,
     }
   }
 
@@ -1056,6 +1061,7 @@ export class ReadAloudController {
       segmentId: seg.segmentId,
       startOffset: seg.startOffset,
       endOffsetExclusive: seg.endOffsetExclusive,
+      exact: seg.exact,
     }
   }
 
@@ -1070,6 +1076,8 @@ export class ReadAloudController {
         durChapterPos: 0,
         eventTime,
         reason,
+        exact: this.activePlan ? this.activePlan.exact : true,
+        approximate: this.activePlan ? this.activePlan.approximate : false,
       }
     }
     if (!this.activePlan) return null
@@ -1086,6 +1094,8 @@ export class ReadAloudController {
       durChapterPos,
       eventTime,
       reason,
+      exact: seg ? seg.exact : this.activePlan.exact,
+      approximate: this.activePlan.approximate,
     }
   }
 
