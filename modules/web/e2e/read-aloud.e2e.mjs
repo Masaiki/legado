@@ -581,6 +581,23 @@ async function main() {
 
     await page.click('[data-testid="ra-toggle-expand"]')
     await page.waitForSelector('[data-testid="ra-expanded-section"]')
+    // Assert active highlighted paragraph is scrolled into view strictly above the expanded panel
+    await page.waitForFunction(() => {
+      const panel = document.querySelector('[data-testid="read-aloud-panel"]')?.getBoundingClientRect()
+      const active = document
+        .querySelector('.chapter-para.is-read-aloud-active')
+        ?.getBoundingClientRect()
+      return Boolean(panel && active && active.top >= 48 && active.bottom <= panel.top)
+    })
+    const expandedBoxCheck = await page.evaluate(() => {
+      const panel = document.querySelector('[data-testid="read-aloud-panel"]').getBoundingClientRect()
+      const active = document.querySelector('.chapter-para.is-read-aloud-active').getBoundingClientRect()
+      return { panelTop: panel.top, activeTop: active.top, activeBottom: active.bottom }
+    })
+    assert.ok(
+      expandedBoxCheck.activeBottom <= expandedBoxCheck.panelTop,
+      `Active paragraph bottom (${expandedBoxCheck.activeBottom}) must be above expanded panel top (${expandedBoxCheck.panelTop})`,
+    )
     await page.screenshot({ path: path.join(screenshotDir, 'mobile-expanded.png') })
 
     // Stop before switching to dark mode screenshot

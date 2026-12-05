@@ -1,6 +1,7 @@
 <template>
   <aside
     v-if="visible"
+    ref="panelRef"
     class="read-aloud-panel"
     :class="{ night: isNight, expanded: settings.panel.expanded }"
     :style="panelStyle"
@@ -399,7 +400,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { HttpTtsSource, TtsVoice } from '@/api/tts'
 import type { SleepTimerMode } from '@/composables/useReadAloud'
 import type {
@@ -456,7 +457,53 @@ const emit = defineEmits<{
   setSleepTimer: [mode: SleepTimerMode]
   preview: []
   stopPreview: []
+  heightChange: [height: number]
 }>()
+
+const panelRef = ref<HTMLElement | null>(null)
+let resizeObserver: ResizeObserver | null = null
+let lastEmittedHeight = -1
+
+function emitPanelHeight() {
+  const nextHeight = props.visible && panelRef.value
+    ? Math.ceil(panelRef.value.getBoundingClientRect().height)
+    : 0
+  if (nextHeight !== lastEmittedHeight) {
+    lastEmittedHeight = nextHeight
+    emit('heightChange', nextHeight)
+  }
+}
+
+function attachObserver() {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  if (props.visible && panelRef.value && typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(() => emitPanelHeight())
+    resizeObserver.observe(panelRef.value)
+  }
+  emitPanelHeight()
+}
+
+watch(
+  () => [props.visible, props.settings.panel.expanded, props.status, props.error?.message],
+  async () => {
+    await nextTick()
+    attachObserver()
+  },
+)
+
+onMounted(() => {
+  attachObserver()
+})
+
+onUnmounted(() => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  if (lastEmittedHeight !== 0) {
+    lastEmittedHeight = 0
+    emit('heightChange', 0)
+  }
+})
 
 const timerOptions: Array<{ value: SleepTimerMode; label: string }> = [
   { value: 'off', label: '关闭' },

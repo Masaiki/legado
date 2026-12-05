@@ -162,10 +162,13 @@ const scrollToParagraphVisible = (paragraphIndex: number, bottomObstructionPx = 
   if (rect.top >= topSafe && rect.bottom <= bottomSafe) {
     return
   }
-  const delta =
+  const rawDelta =
     rect.top < topSafe
       ? rect.top - topSafe - 16
       : rect.bottom - bottomSafe + 16
+  const maxDownDelta = Math.max(0, rect.top - topSafe - 8)
+  const delta = rawDelta > 0 ? Math.min(rawDelta, maxDownDelta) : rawDelta
+  if (Math.abs(delta) < 1) return
   window.scrollBy({ top: delta, behavior: 'smooth' })
 }
 

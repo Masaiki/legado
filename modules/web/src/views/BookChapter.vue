@@ -180,11 +180,8 @@
           :class="{
             compact: effectiveMode !== 'text',
             'with-read-aloud-panel': effectiveMode === 'text' && readAloud.panelOpen.value,
-            'with-read-aloud-expanded':
-              effectiveMode === 'text' &&
-              readAloud.panelOpen.value &&
-              readAloud.settings.value.panel.expanded,
           }"
+          :style="bottomBarStyle"
         ></div>
       </div>
     </div>
@@ -233,6 +230,7 @@
       @setSleepTimer="readAloud.setSleepTimer($event)"
       @preview="readAloud.previewVoice()"
       @stopPreview="readAloud.stopPreview()"
+      @heightChange="onReadAloudPanelHeightChange"
     />
   </div>
 </template>
@@ -541,6 +539,7 @@ const onResize = () => {
   store.setMiniInterface(window.innerWidth < 776)
   const width = store.config.readWidth
   checkPageWidth(width)
+  reensureActiveParagraphVisible()
 }
 const checkPageWidth = (readWidth: number) => {
   if (store.miniInterface) return
@@ -673,6 +672,15 @@ const toChapterPos = (pos: number) => {
   })
 }
 
+const readAloudPanelHeight = ref(0)
+
+const bottomBarStyle = computed(() => {
+  if (effectiveMode.value === 'text' && readAloud.panelOpen.value && readAloudPanelHeight.value > 0) {
+    return { height: `${readAloudPanelHeight.value + 32}px` }
+  }
+  return undefined
+})
+
 const scrollToActiveReadAloudParagraph = (targetChapterIdx: number, paragraphIdx: number) => {
   nextTick(() => {
     const comp = Array.isArray(chapterRef.value)
@@ -681,12 +689,31 @@ const scrollToActiveReadAloudParagraph = (targetChapterIdx: number, paragraphIdx
             chapterData.value[i]?.index === targetChapterIdx,
         )
       : chapterRef.value
+    const fallbackReserve = readAloud.settings.value.panel.expanded ? 360 : 112
     const bottomReserve = readAloud.panelOpen.value
-      ? readAloud.settings.value.panel.expanded
-        ? 360
-        : 112
+      ? Math.max(32, (readAloudPanelHeight.value || fallbackReserve) + 16)
       : 32
     comp?.scrollToParagraphVisible?.(paragraphIdx, bottomReserve)
+  })
+}
+
+const reensureActiveParagraphVisible = () => {
+  if (
+    effectiveMode.value !== 'text' ||
+    !readAloud.settings.value.follow ||
+    readAloud.followPausedByScroll.value ||
+    readAloud.activeParagraphIndex.value === null
+  ) {
+    return
+  }
+  const targetChapterIdx = readAloud.activeChapterIndex.value ?? chapterIndex.value
+  scrollToActiveReadAloudParagraph(targetChapterIdx, readAloud.activeParagraphIndex.value)
+}
+
+const onReadAloudPanelHeightChange = (height: number) => {
+  readAloudPanelHeight.value = height
+  nextTick(() => {
+    reensureActiveParagraphVisible()
   })
 }
 
@@ -1342,10 +1369,6 @@ onBeforeRouteLeave(async () => {
 
         &.with-read-aloud-panel {
           height: calc(140px + env(safe-area-inset-bottom, 0px));
-        }
-
-        &.with-read-aloud-expanded {
-          height: calc(380px + env(safe-area-inset-bottom, 0px));
         }
       }
     }
