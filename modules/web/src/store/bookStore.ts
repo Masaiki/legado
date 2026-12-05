@@ -36,8 +36,16 @@ type ProgressSession = {
   pending?: BookProgress
   conflict?: BookProgress
   beaconTime?: number
+  // beacon 拿不到响应：记下最近发出的快照，服务端回报的"较新进度"若正是其中之一，即本页自己的写入
+  beacons?: BookProgress[]
   failures: number
 }
+
+const MAX_TRACKED_BEACONS = 8
+const sameProgress = (a: BookProgress, b: BookProgress) =>
+  a.durChapterTime === b.durChapterTime &&
+  a.durChapterIndex === b.durChapterIndex &&
+  a.durChapterPos === b.durChapterPos
 
 const progressKey = (name: string, author: string) => JSON.stringify([name, author])
 const progressSaves = new Map<string, Promise<void>>()
@@ -317,8 +325,14 @@ export const useBookStore = defineStore('book', {
             })
             if (!data.isSuccess) throw new Error(data.errorMsg)
             if (data.data && data.data.status === 'conflict') {
+              const newer = data.data.progress
+              if (newer && session.beacons?.some(b => sameProgress(b, newer))) {
+                // 较新的一方是本页先前发出的 beacon（切后台时写入），不是别的设备：推进基准后重试
+                session.base = Math.max(session.base, newer.durChapterTime)
+                continue
+              }
               session.pending = undefined
-              session.conflict = data.data.progress
+              session.conflict = newer
               return
             }
             const saved = data.data ? data.data.progress : snapshot
@@ -351,11 +365,16 @@ export const useBookStore = defineStore('book', {
       const snapshot = session?.pending
       if (!snapshot || session.conflict || session.failures >= 2 || progressSaves.has(key) ||
           session.beaconTime === snapshot.durChapterTime) return
+      // 连续 beacon（后台持续朗读）以上一条 beacon 为基准，否则第二条起都会被服务端判为与自己冲突
+      const lastBeacon = session.beacons?.[session.beacons.length - 1]
       if (API.saveBookProgressWithBeacon({
         ...snapshot,
-        baseDurChapterTime: session.base,
+        baseDurChapterTime: Math.max(session.base, lastBeacon?.durChapterTime ?? 0),
         writeMode: 'auto',
-      })) session.beaconTime = snapshot.durChapterTime
+      })) {
+        session.beaconTime = snapshot.durChapterTime
+        session.beacons = [...(session.beacons ?? []), snapshot].slice(-MAX_TRACKED_BEACONS)
+      }
     },
   },
 })
