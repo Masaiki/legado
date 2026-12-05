@@ -10,7 +10,6 @@ import type {
 } from '@/book'
 import type { webReadConfig } from '@/web'
 import { toast } from '@/utils/toast'
-import { toRaw } from 'vue'
 
 const default_config: webReadConfig = {
   theme: 0,
@@ -28,6 +27,20 @@ const default_config: webReadConfig = {
   readerMode: 'auto',
 }
 let webReadConfigLoadedDate: Date | undefined
+
+type ProgressOwner = 'scroll' | 'readAloud'
+
+type ProgressSession = {
+  base: number
+  cursor?: { index: number; pos: number }
+  pending?: BookProgress
+  conflict?: BookProgress
+  beaconTime?: number
+  failures: number
+}
+
+const progressKey = (name: string, author: string) => JSON.stringify([name, author])
+const progressSaves = new Map<string, Promise<void>>()
 
 export const useBookStore = defineStore('book', {
   state: () => {
@@ -48,6 +61,8 @@ export const useBookStore = defineStore('book', {
         coverUrl?: string
         origin?: string
       },
+      progressOwner: 'scroll' as ProgressOwner,
+      progressSessions: {} as Record<string, ProgressSession>,
       contentLoading: true,
       showContent: false,
       config: default_config,
@@ -57,20 +72,9 @@ export const useBookStore = defineStore('book', {
     }
   },
   getters: {
-    bookProgress: (state): BookProgress | undefined => {
-      if (state.catalog.length == 0) return
-      const { chapterIndex, chapterPos, name, author } = state.readingBook
-      const title = state.catalog[chapterIndex]?.title
-      if (!title) return
-      return {
-        name,
-        author,
-        durChapterIndex: chapterIndex,
-        durChapterPos: chapterPos,
-        durChapterTime: new Date().getTime(),
-        durChapterTitle: title,
-      }
-    },
+    progressConflict: state => state.progressSessions[
+      progressKey(state.readingBook.name, state.readingBook.author)
+    ]?.conflict,
     theme: state => {
       return state.config.theme
     },
@@ -189,8 +193,68 @@ export const useBookStore = defineStore('book', {
     setContentLoading(loading: boolean) {
       this.contentLoading = loading
     },
-    setReadingBook(readingBook: typeof this.readingBook) {
+    setReadingBook(readingBook: typeof this.readingBook, baseDurChapterTime = 0) {
       this.readingBook = readingBook
+      this.progressOwner = 'scroll'
+      const key = progressKey(readingBook.name, readingBook.author)
+      const cursor = { index: readingBook.chapterIndex, pos: readingBook.chapterPos }
+      const session = this.progressSessions[key]
+      if (session) {
+        session.base = Math.max(session.base, baseDurChapterTime)
+        session.cursor = cursor
+      } else {
+        this.progressSessions[key] = { base: baseDurChapterTime, cursor, failures: 0 }
+      }
+    },
+    // The external controller owns both the cursor and writes until it gives ownership back.
+    setProgressOwner(owner: ProgressOwner) {
+      if (this.progressOwner === owner) return
+      if (owner === 'readAloud') {
+        const { name, author } = this.readingBook
+        const session = this.progressSessions[progressKey(name, author)]
+        if (session?.pending) {
+          session.pending = undefined
+          session.cursor = undefined
+        }
+      }
+      this.progressOwner = owner
+    },
+    recordReadingProgress(index: number, pos: number, owner: ProgressOwner = 'scroll') {
+      if (this.progressOwner !== owner) return
+      const chapter = this.catalog[index]
+      if (!chapter) return
+      const book = this.readingBook
+      book.chapterIndex = index
+      book.chapterPos = pos
+      if (book.isSeachBook) return
+      const session = this.progressSessions[progressKey(book.name, book.author)]
+      if (!session || session.conflict || (session.cursor?.index === index && session.cursor.pos === pos)) return
+      session.cursor = { index, pos }
+      session.pending = {
+        name: book.name,
+        author: book.author,
+        durChapterIndex: chapter.index ?? index,
+        durChapterPos: pos,
+        durChapterTitle: chapter.title,
+        durChapterTime: Math.max(Date.now(), session.base + 1, (session.pending?.durChapterTime ?? 0) + 1),
+      }
+      session.failures = 0
+    },
+    acceptProgressConflict(progress: BookProgress, index: number) {
+      const session = this.progressSessions[progressKey(progress.name, progress.author)]
+      if (!session?.conflict) return
+      session.base = progress.durChapterTime
+      sessionStorage.setItem('baseDurChapterTime', String(session.base))
+      session.cursor = { index, pos: progress.durChapterPos }
+      session.conflict = undefined
+      session.pending = undefined
+      this.updateShelfProgress(progress, this.readingBook.bookUrl)
+    },
+    updateShelfProgress(progress: BookProgress, bookUrl: string) {
+      for (const list of [this.shelf, ...Object.values(this.shelfGroupCache)]) {
+        const index = list.findIndex(book => book.bookUrl === bookUrl)
+        if (index >= 0) list[index] = { ...list[index], ...progress }
+      }
     },
     async loadWebConfig() {
       if (webReadConfigLoadedDate === undefined) {
@@ -230,26 +294,68 @@ export const useBookStore = defineStore('book', {
     clearSearchBooks() {
       this.searchBooks = []
     },
-    async saveBookProgress() {
-      if (!this.bookProgress) return Promise.resolve()
-      const { bookUrl } = this.readingBook
-      const shelfRaw = toRaw(this.shelf)
-      const findIndex = shelfRaw.findIndex(book => book.bookUrl === bookUrl)
-      if (findIndex > -1) {
-        this.shelf[findIndex] = Object.assign(
-          {},
-          shelfRaw[findIndex],
-          this.bookProgress,
-        )
+    saveBookProgress(): Promise<void> {
+      if (document.visibilityState === 'hidden') {
+        this.flushBookProgressBeacon()
+        return Promise.resolve()
       }
-      for (const groupKey of Object.keys(this.shelfGroupCache)) {
-        const list = this.shelfGroupCache[groupKey]
-        const idx = list.findIndex(b => b.bookUrl === bookUrl)
-        if (idx > -1) {
-          list[idx] = Object.assign({}, list[idx], this.bookProgress)
+      const { bookUrl, name, author } = this.readingBook
+      const key = progressKey(name, author)
+      const queued = progressSaves.get(key)
+      if (queued) return queued
+      const session = this.progressSessions[key]
+      if (!session?.pending || session.conflict || session.failures >= 2) return Promise.resolve()
+      const save = async () => {
+        while (session.pending && !session.conflict && session.failures < 2 &&
+               document.visibilityState !== 'hidden') {
+          const snapshot = session.pending
+          try {
+            const { data } = await API.saveBookProgress({
+              ...snapshot,
+              baseDurChapterTime: session.base,
+              writeMode: 'auto',
+            })
+            if (!data.isSuccess) throw new Error(data.errorMsg)
+            if (data.data && data.data.status === 'conflict') {
+              session.pending = undefined
+              session.conflict = data.data.progress
+              return
+            }
+            const saved = data.data ? data.data.progress : snapshot
+            session.base = saved.durChapterTime
+            if (this.readingBook.bookUrl === bookUrl) {
+              sessionStorage.setItem('baseDurChapterTime', String(session.base))
+            }
+            this.updateShelfProgress(saved, bookUrl)
+            if (session.pending === snapshot) session.pending = undefined
+          } catch (error) {
+            if (session.pending === snapshot) {
+              session.failures++
+              console.warn('阅读进度保存失败', error)
+              return
+            }
+          }
         }
       }
-      return API.saveBookProgressWithBeacon(this.bookProgress)
+      const request = save().finally(() => {
+        progressSaves.delete(key)
+        if (document.visibilityState === 'hidden') this.flushBookProgressBeacon()
+      })
+      progressSaves.set(key, request)
+      return request
+    },
+    flushBookProgressBeacon() {
+      const { name, author } = this.readingBook
+      const key = progressKey(name, author)
+      const session = this.progressSessions[key]
+      const snapshot = session?.pending
+      if (!snapshot || session.conflict || session.failures >= 2 || progressSaves.has(key) ||
+          session.beaconTime === snapshot.durChapterTime) return
+      if (API.saveBookProgressWithBeacon({
+        ...snapshot,
+        baseDurChapterTime: session.base,
+        writeMode: 'auto',
+      })) session.beaconTime = snapshot.durChapterTime
     },
   },
 })

@@ -4,7 +4,7 @@
     v-for="(para, index) in contents"
     :key="index"
     ref="paragraphRef"
-    :data-chapterpos="chapterPos[index]"
+    :data-chapterpos="canSyncParagraphs ? offsetMap?.paragraphs[index]?.nativeStart : undefined"
   >
     <img
       class="full"
@@ -20,6 +20,7 @@
 <script setup lang="ts">
 import { isLegadoUrl } from '@/utils/utils'
 import API from '@api'
+import type { BookContentOffsetMap } from '@/api/api'
 import jump from '@/plugins/jump'
 import type { webReadConfig } from '@/web'
 
@@ -32,6 +33,8 @@ const props = defineProps<{
   chapterIndex: number
   contents: Array<string>
   title: string
+  offsetMap?: BookContentOffsetMap
+  progressEnabled: boolean
   spacing: webReadConfig['spacing']
   fontFamily: string
   fontSize: string
@@ -106,32 +109,23 @@ const handleImgLoadError = (event: Event) => {
   }
 }
 
-const calculateWordCount = (paragraph: string) => {
-  //内嵌图片文字为1
-  const imagePlaceHolder = ' '
-  return paragraph.replace(imgPattern, imagePlaceHolder).length
-}
-const chapterPos = computed(() => {
-  let pos = -1
-  return Array.from(props.contents, content => {
-    pos += calculateWordCount(content) + 1 //计算上一段的换行符
-    return pos
-  })
-})
+const canSyncParagraphs = computed(() =>
+  props.offsetMap?.exact === true && props.offsetMap.paragraphs.length === props.contents.length,
+)
 
 const titleRef = ref<HTMLElement>()
 const paragraphRef = ref<HTMLParagraphElement[]>()
 const scrollToReadedLength = (length: number) => {
-  if (length === 0) return
-  const paragraphIndex = chapterPos.value.findIndex(
-    wordCount => wordCount >= length,
-  )
-  if (paragraphIndex === -1) return
-  nextTick(() => {
-    jump(paragraphRef.value![paragraphIndex], {
-      duration: 0,
-    })
-  })
+  if (!length || !canSyncParagraphs.value) return
+  const paragraphs = props.offsetMap!.paragraphs
+  for (let index = paragraphs.length - 1; index >= 0; index--) {
+    const { nativeStart, nativeEnd } = paragraphs[index]
+    if (nativeStart <= Math.abs(length) && nativeEnd > nativeStart) {
+      const target = paragraphRef.value?.[index]
+      if (target) jump(target, { duration: 0 })
+      return
+    }
+  }
 }
 defineExpose({
   scrollToReadedLength,
@@ -142,12 +136,9 @@ onMounted(() => {
   intersectionObserver = new IntersectionObserver(
     entries => {
       for (const { target, isIntersecting } of entries) {
-        if (isIntersecting) {
-          emit(
-            'readedLengthChange',
-            props.chapterIndex,
-            parseInt((target as HTMLElement).dataset.chapterpos as string),
-          )
+        const position = (target as HTMLElement).dataset.chapterpos
+        if (isIntersecting && position !== undefined && props.progressEnabled) {
+          emit('readedLengthChange', props.chapterIndex, Number(position))
         }
       }
     },

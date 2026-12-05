@@ -568,8 +568,9 @@ const startReading = async (targetIndex?: number) => {
     }
   }
 
-  const index = targetIndex !== undefined ? targetIndex : durChapterIndex.value
-  const pos = targetIndex !== undefined && targetIndex !== durChapterIndex.value ? 0 : ((book.value as Book).durChapterPos || 0)
+  const index = targetIndex ?? durChapterIndex.value
+  const serverIndex = targetIndex === undefined ? index : (catalog.value[index]?.index ?? index)
+  const pos = serverIndex === durChapterIndex.value ? ((book.value as Book).durChapterPos || 0) : 0
 
   const origin = ('origin' in book.value ? book.value.origin : '') || ''
   const bookType = ('type' in book.value ? book.value.type : 0) || 0
@@ -579,6 +580,9 @@ const startReading = async (targetIndex?: number) => {
   sessionStorage.setItem('bookName', book.value.name)
   sessionStorage.setItem('bookAuthor', book.value.author)
   sessionStorage.setItem('chapterIndex', String(index))
+  sessionStorage.setItem('baseDurChapterTime', String((book.value as Book).durChapterTime ?? 0))
+  if (targetIndex === undefined) sessionStorage.setItem('serverChapterIndex', String(index))
+  else sessionStorage.removeItem('serverChapterIndex')
   sessionStorage.setItem('chapterPos', String(pos))
   sessionStorage.setItem('isSeachBook', String(!nowInShelf))
   sessionStorage.setItem('bookOrigin', origin)
