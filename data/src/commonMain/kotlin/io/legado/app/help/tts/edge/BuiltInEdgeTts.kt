@@ -18,7 +18,7 @@ import okio.Path.Companion.toPath
 @Serializable
 data class EdgeVoice(val shortName: String, val locale: String, val displayName: String)
 
-internal sealed class EdgeTtsException(message: String) : Exception(message) {
+sealed class EdgeTtsException(message: String) : Exception(message) {
     class Rejected(val status: Int, val date: String? = null) : EdgeTtsException("Edge TTS HTTP $status")
     class Protocol(message: String) : EdgeTtsException(message)
     class Timeout : EdgeTtsException("Edge TTS request timed out")
@@ -26,6 +26,8 @@ internal sealed class EdgeTtsException(message: String) : Exception(message) {
 }
 
 internal interface EdgeTtsTransport {
+    val nativeAvailable: Boolean get() = true
+
     suspend fun voices(): List<EdgeVoice>
     suspend fun synthesize(text: String, voice: String, rate: String): ByteArray
 }
@@ -39,7 +41,8 @@ object BuiltInEdgeTts {
     private val fallback = listOf(EdgeVoice(DEFAULT_VOICE, "zh-CN", "晓晓"))
     private val refreshLock = Mutex()
 
-    val available: Boolean get() = edgeTtsTransport != null
+    val available: Boolean get() = edgeTtsTransport?.nativeAvailable == true
+    val serverAvailable: Boolean get() = edgeTtsTransport != null
 
     var selectedVoice: String
         get() = PreferenceProviders.get().getString(PreferKey.edgeTtsVoice, DEFAULT_VOICE)
@@ -56,11 +59,11 @@ object BuiltInEdgeTts {
     fun matches(config: HttpTTS): Boolean = config.id == ID && config.url.startsWith(URL_PREFIX)
 
     internal suspend fun synthesize(config: HttpTTS, text: String, speed: Float): ByteArray =
-        checkNotNull(edgeTtsTransport).synthesize(
-            text,
-            config.url.removePrefix(URL_PREFIX),
-            EdgeProtocol.formatSignedPercent(speed),
-        )
+        synthesizeExplicit(config.url.removePrefix(URL_PREFIX), speed, text)
+
+    /** Uses only request parameters, independently of the native read-aloud preferences. */
+    suspend fun synthesizeExplicit(voice: String, rate: Float, text: String): ByteArray =
+        checkNotNull(edgeTtsTransport).synthesize(text, voice, EdgeProtocol.formatSignedPercent(rate))
 
     private fun voiceCachePath() = AppFilesDirs.get().cacheDir + "/edge-tts-voices.json"
 

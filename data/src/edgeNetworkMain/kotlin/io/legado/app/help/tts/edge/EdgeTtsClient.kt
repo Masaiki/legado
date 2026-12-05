@@ -28,6 +28,7 @@ internal expect fun classifyEdgePlatformError(error: Throwable): EdgeTtsExceptio
 /** Microsoft Edge Read Aloud protocol client (Sec-MS-GEC v2). */
 internal class EdgeTtsClient(
     private val client: HttpClient = createEdgeHttpClient(),
+    override val nativeAvailable: Boolean = true,
     private val nowSeconds: () -> Double = { Clock.System.now().toEpochMilliseconds() / 1000.0 },
 ) : EdgeTtsTransport {
 
