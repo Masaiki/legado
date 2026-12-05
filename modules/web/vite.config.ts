@@ -34,6 +34,11 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true,
           ws: true,
         },
+        // TTS 的 Origin 校验需要浏览器看到的 Host。
+        "^/(getTtsCapabilities|getTtsVoices|getHttpTtsSources|synthesizeTts)(?:[?]|$)": {
+          target: "http://127.0.0.1:1122",
+          changeOrigin: false,
+        },
         // HTTP 接口: 后端 HttpServer 监听在 1122
         "^/(get|save|delete|cover|image|restoreBackup|addLocalBook|refreshToc|testReplaceRule)": {
           target: "http://127.0.0.1:1122",

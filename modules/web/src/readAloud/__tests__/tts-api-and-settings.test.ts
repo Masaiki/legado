@@ -18,6 +18,16 @@ import {
   type StorageLike,
 } from '../settings'
 
+it('proxies all four TTS routes in development while preserving the browser Host', async () => {
+  const { loadConfigFromFile } = await import('vite')
+  const config = await loadConfigFromFile({ command: 'serve', mode: 'development' })
+  const proxies = Object.entries(config?.config.server?.proxy ?? {})
+  for (const path of ['/getTtsCapabilities', '/getTtsVoices?engine=edge', '/getHttpTtsSources', '/synthesizeTts']) {
+    const proxy = proxies.find(([pattern]) => new RegExp(pattern).test(path))?.[1]
+    expect(proxy, path).toMatchObject({ target: 'http://127.0.0.1:1122', changeOrigin: false })
+  }
+})
+
 describe('src/api/tts', () => {
   it('resolves endpoint URLs relative to ajax.defaults.baseURL without losing subpath', () => {
     const prev = ajax.defaults.baseURL
