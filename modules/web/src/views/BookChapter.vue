@@ -656,7 +656,8 @@ const reParseCurrentChapter = () => {
   if (catalog.value.length === 0) return
   void readAloud.stop()
   toast.info('正在刷新当前章节正文...')
-  getContent(chapterIndex.value, true, 0, true)
+  // 保留当前阅读位置（stop 已同步把朗读的最终位置写回 readingBook），否则刷新会把进度覆盖为章首
+  getContent(chapterIndex.value, true, store.readingBook.chapterPos, true)
 }
 
 const chapter = ref()
