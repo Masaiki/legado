@@ -100,7 +100,8 @@ open class AnalyzeUrlCore(
     /** 额外注入到 evalJS 作用域的键值对，例如 key、page */
     private val variables: Map<AppConst.JsVarName, Any>? = null,
     /** 同名参数共享的原始选择；非空时优先于 [selectedOptions] 的最终文本 */
-    private val optionSelections: Map<String, ExploreOptionSelection>? = null
+    private val optionSelections: Map<String, ExploreOptionSelection>? = null,
+    private val literalRequest: Boolean = false
 ) : JsExtensionsCommon {
 
     private var tmpUrl = rawUrl
@@ -148,7 +149,9 @@ open class AnalyzeUrlCore(
 
         // 添加 source 级别的请求头
         if (headerMapF.isNullOrEmpty()) {
-            val sourceHeaders = source?.getHeaderMap(hasLoginHeader, this::evalJS) ?: emptyMap()
+            val sourceHeaders = source?.getHeaderMap(hasLoginHeader) {
+                if (literalRequest) null else evalJS(it)
+            } ?: emptyMap()
             headerMap.putAll(sourceHeaders)
             headerMap.remove("proxy")?.let { proxy = it }
         } else {
@@ -169,6 +172,11 @@ open class AnalyzeUrlCore(
      */
     fun initUrl() {
         tmpUrl = rawUrl
+        if (literalRequest) {
+            ruleUrl = tmpUrl
+            analyzeUrl()
+            return
+        }
         //执行@js,<js></js>
         analyzeJs()
         ruleUrl = tmpUrl
@@ -266,7 +274,7 @@ open class AnalyzeUrlCore(
             }
             option?.let { opt ->
                 opt.headers?.forEach { (k, v) -> headerMap[k] = v.toString() }
-                opt.js?.let { jsStr -> evalJS(jsStr, url)?.toString()?.let { url = it } }
+                if (!literalRequest) opt.js?.let { jsStr -> evalJS(jsStr, url)?.toString()?.let { url = it } }
             }
         }
         urlNoQuery = url
@@ -456,6 +464,15 @@ open class AnalyzeUrlCore(
      */
     suspend fun getResponseAwait(): KmpResponse =
         withSourceOperationTimeout { sourceResponseCall { it } }
+
+    /** Isolated Web TTS client owns DNS, redirects and retries. Consume while cancellation still owns the call. */
+    internal suspend fun <T> consumeLiteralResponse(client: KmpHttpClient, consume: (KmpResponse) -> T): T =
+        concurrentRateLimiter.withLimit {
+            client.newCallConsume(0, {
+                addHeaders(headerMap)
+                configureRequest()
+            }, consume)
+        }
 
     /**
      * 书源请求公共路径: 限流排队/setCookie/统一请求配置/saveCookie, 最终响应体由 [consume]

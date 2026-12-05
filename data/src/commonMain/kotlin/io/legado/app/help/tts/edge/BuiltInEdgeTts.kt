@@ -22,6 +22,7 @@ sealed class EdgeTtsException(message: String) : Exception(message) {
     class Rejected(val status: Int, val date: String? = null) : EdgeTtsException("Edge TTS HTTP $status")
     class Protocol(message: String) : EdgeTtsException(message)
     class Timeout : EdgeTtsException("Edge TTS request timed out")
+    class TooLarge : EdgeTtsException("Edge TTS audio exceeds the limit")
     class Network : EdgeTtsException("Edge TTS network failure")
 }
 
@@ -29,7 +30,7 @@ internal interface EdgeTtsTransport {
     val nativeAvailable: Boolean get() = true
 
     suspend fun voices(): List<EdgeVoice>
-    suspend fun synthesize(text: String, voice: String, rate: String): ByteArray
+    suspend fun synthesize(text: String, voice: String, rate: String, maxBytes: Int = Int.MAX_VALUE): ByteArray
 }
 
 internal expect val edgeTtsTransport: EdgeTtsTransport?
@@ -59,11 +60,13 @@ object BuiltInEdgeTts {
     fun matches(config: HttpTTS): Boolean = config.id == ID && config.url.startsWith(URL_PREFIX)
 
     internal suspend fun synthesize(config: HttpTTS, text: String, speed: Float): ByteArray =
-        synthesizeExplicit(config.url.removePrefix(URL_PREFIX), speed, text)
+        checkNotNull(edgeTtsTransport).synthesize(
+            text, config.url.removePrefix(URL_PREFIX), EdgeProtocol.formatSignedPercent(speed),
+        )
 
     /** Uses only request parameters, independently of the native read-aloud preferences. */
     suspend fun synthesizeExplicit(voice: String, rate: Float, text: String): ByteArray =
-        checkNotNull(edgeTtsTransport).synthesize(text, voice, EdgeProtocol.formatSignedPercent(rate))
+        checkNotNull(edgeTtsTransport).synthesize(text, voice, EdgeProtocol.formatSignedPercent(rate), 4 * 1024 * 1024)
 
     private fun voiceCachePath() = AppFilesDirs.get().cacheDir + "/edge-tts-voices.json"
 

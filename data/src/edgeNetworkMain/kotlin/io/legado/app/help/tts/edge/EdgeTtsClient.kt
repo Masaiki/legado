@@ -44,18 +44,18 @@ internal class EdgeTtsClient(
             ?: throw EdgeTtsException.Protocol("Edge voice catalog was empty")
     }
 
-    override suspend fun synthesize(text: String, voice: String, rate: String): ByteArray {
+    override suspend fun synthesize(text: String, voice: String, rate: String, maxBytes: Int): ByteArray {
         val escaped = EdgeProtocol.escapeXml(EdgeProtocol.removeIncompatibleCharacters(text))
         val audio = Buffer()
         for (chunk in EdgeProtocol.splitTextByByteLength(escaped)) {
             val ssml = EdgeProtocol.buildSsml(voice, rate, chunk)
-            audio.write(requestWithClockRetry { synthesizeChunk(ssml) })
+            audio.write(requestWithClockRetry { synthesizeChunk(ssml, maxBytes - audio.size) })
         }
         if (audio.size == 0L) throw EdgeTtsException.Protocol("Edge returned no audio")
         return audio.readByteArray()
     }
 
-    private suspend fun synthesizeChunk(ssml: String): ByteArray {
+    private suspend fun synthesizeChunk(ssml: String, maxBytes: Long): ByteArray {
         val session = client.webSocketSession(
             EdgeProtocol.buildWssUrl(
                 EdgeProtocol.DEFAULT_BASE_WSS_URL,
@@ -74,7 +74,10 @@ internal class EdgeTtsClient(
             val audio = Buffer()
             for (frame in session.incoming) {
                 when (frame) {
-                    is Frame.Binary -> EdgeProtocol.parseBinaryFrame(frame.readBytes())?.let { audio.write(it) }
+                    is Frame.Binary -> EdgeProtocol.parseBinaryFrame(frame.readBytes())?.let {
+                        if (audio.size + it.size > maxBytes) throw EdgeTtsException.TooLarge()
+                        audio.write(it)
+                    }
                     is Frame.Text -> if (EdgeProtocol.isTurnEnd(frame.readText())) {
                         if (audio.size == 0L) throw EdgeTtsException.Protocol("Edge returned no audio")
                         return audio.readByteArray()
