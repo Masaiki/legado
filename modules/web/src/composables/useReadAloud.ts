@@ -26,6 +26,7 @@ import {
   type ReadAloudSettings,
   type Segment,
   type StorageLike,
+  type StartPlaybackOptions,
   type SystemVoiceInfo,
 } from '@/readAloud'
 
@@ -57,6 +58,7 @@ export interface UseReadAloudOptions {
   disableMediaSession?: boolean
 }
 
+const MAX_CHAPTER_HANDOFFS = 4
 const PREVIEW_SAMPLE_TEXT = '这是一段朗读试听，用于测试当前声线和语速。'
 
 export function useReadAloud(options: UseReadAloudOptions) {
@@ -100,10 +102,11 @@ export function useReadAloud(options: UseReadAloudOptions) {
   const isPreviewing = ref(false)
   const previewError = ref<string | null>(null)
   let previewToken = 0
+  let cancelPreview: (() => void) | undefined
 
-  // Cache chapter inputs loaded by chapterLoader so highlight/switch can sync UI smoothly
+  // Keep raw chapter data only until it can be handed to the reader.
   const loadedChapterCache = new Map<string, LoadedChapterInput>()
-  let lastDisplayedChapterIdx: number | null = null
+  let pendingPlayback: AbortController | undefined
 
   const throttledSaveProgress = useThrottleFn(
     () => {
@@ -237,18 +240,29 @@ export function useReadAloud(options: UseReadAloudOptions) {
     }
   }
 
-  // Wire controller chapterLoader to BookChapter loader + UI sync cache
+  function cacheLoadedChapter(loaded: LoadedChapterInput) {
+    const key = `${loaded.bookKey}:${loaded.chapterIndex}`
+    loadedChapterCache.delete(key)
+    loadedChapterCache.set(key, loaded)
+    if (loadedChapterCache.size > MAX_CHAPTER_HANDOFFS) {
+      const oldest = loadedChapterCache.keys().next()
+      if (!oldest.done) loadedChapterCache.delete(oldest.value)
+    }
+  }
+
   controller.setChapterLoader(async (arrayIndex, signal) => {
     const loaded = await options.loadChapterForReadAloud(arrayIndex, signal)
-    if (loaded) {
-      loadedChapterCache.set(`${loaded.bookKey}:${loaded.chapterIndex}`, loaded)
+    if (loaded && !signal.aborted && loaded.bookKey === options.bookUrl.value) {
+      cacheLoadedChapter(loaded)
     }
     return loaded
   })
 
-  function flushCurrentProgress(flush: boolean): Promise<void> {
-    if (!flush) return Promise.resolve()
-    return store.saveBookProgress()
+  function finishReadAloudProgress(flush = true): Promise<void> {
+    const saved = flush ? store.saveBookProgress() : Promise.resolve()
+    store.setProgressOwner('scroll')
+    loadedChapterCache.clear()
+    return saved
   }
 
   function clearSleepTimer() {
@@ -288,60 +302,43 @@ export function useReadAloud(options: UseReadAloudOptions) {
   })
 
   const unsubProgress = controller.on('progress', (ev: ReadAloudProgressEvent) => {
-    if (store.progressOwner !== 'readAloud') return
+    if (store.progressOwner !== 'readAloud' || ev.bookKey !== options.bookUrl.value) return
     if (ev.chapterIndex < 0 || ev.chapterIndex >= options.catalog.value.length) return
 
-    store.recordReadingProgress(ev.chapterIndex, ev.durChapterPos, 'readAloud')
+    store.recordReadingProgress(ev.chapterIndex, ev.approximate ? 0 : ev.durChapterPos, 'readAloud')
 
-    if (
-      ev.reason === 'chapter_completed' &&
-      sleepTimerMode.value === 'chapter'
-    ) {
+    if (ev.reason === 'chapter_completed' && sleepTimerMode.value === 'chapter') {
       clearSleepTimer()
-      // Synchronously stop before autoNext loads the next chapter; keep real cursor & flush.
+      // Flush the completed chapter before stop emits its final cursor.
+      void finishReadAloudProgress()
       controller.stop()
-      void flushCurrentProgress(true).finally(() => {
-        store.setProgressOwner('scroll')
-      })
       return
     }
 
-    if (
-      ev.reason === 'paused' ||
-      ev.reason === 'chapter_completed' ||
-      ev.reason === 'seek'
-    ) {
-      void flushCurrentProgress(true)
+    if (ev.reason === 'paused' || ev.reason === 'chapter_completed' || ev.reason === 'seek') {
+      void store.saveBookProgress()
     } else if (ev.reason === 'segment_completed') {
       throttledSaveProgress()
     }
   })
 
   const unsubHighlight = controller.on('highlight', async (hl) => {
-    if (!hl) {
-      lastDisplayedChapterIdx = null
-      return
-    }
-    // Sync displayed chapter in BookChapter when auto-advancing or jumping across chapters
-    if (
-      hl.chapterIndex !== options.currentChapterIndex.value &&
-      lastDisplayedChapterIdx !== hl.chapterIndex
-    ) {
-      const cached = loadedChapterCache.get(`${hl.bookKey}:${hl.chapterIndex}`)
-      if (cached && options.syncDisplayedChapter) {
-        lastDisplayedChapterIdx = hl.chapterIndex
-        await options.syncDisplayedChapter(hl.chapterIndex, cached)
-      }
+    if (!hl) return
+    const key = `${hl.bookKey}:${hl.chapterIndex}`
+    const cached = loadedChapterCache.get(key)
+    loadedChapterCache.delete(key)
+    if (cached && hl.chapterIndex !== options.currentChapterIndex.value && options.syncDisplayedChapter) {
+      await options.syncDisplayedChapter(hl.chapterIndex, cached)
+      if (controller.getSnapshot().highlight?.segmentId !== hl.segmentId) return
     }
     if (snapshot.value.settings.follow && !followPausedByScroll.value) {
       options.scrollToParagraph?.(hl.chapterIndex, hl.paragraphIndex)
     }
   })
 
-  const unsubEnded = controller.on('ended', async () => {
+  const unsubEnded = controller.on('ended', () => {
     clearSleepTimer()
-    await flushCurrentProgress(true)
-    store.setProgressOwner('scroll')
+    void finishReadAloudProgress()
   })
 
   // System voices discovery
@@ -442,41 +439,54 @@ export function useReadAloud(options: UseReadAloudOptions) {
     })
   }
 
-  async function ensureChapterInput(arrayIndex: number): Promise<LoadedChapterInput | null> {
-    const ac = new AbortController()
-    const loaded = await options.loadChapterForReadAloud(arrayIndex, ac.signal)
-    if (loaded) {
-      loadedChapterCache.set(`${loaded.bookKey}:${loaded.chapterIndex}`, loaded)
-    }
-    return loaded
+  function cancelPendingPlayback() {
+    pendingPlayback?.abort()
+    pendingPlayback = undefined
   }
 
-  async function playFromCurrentPosition() {
+  async function startPlayback(
+    arrayIndex: number,
+    start: StartPlaybackOptions,
+    onUnavailable?: () => void,
+  ) {
+    cancelPendingPlayback()
     if (!options.isTextMode.value || options.catalog.value.length === 0) return
     stopPreview()
     followPausedByScroll.value = false
-    const idx = options.currentChapterIndex.value
-    const loaded = await ensureChapterInput(idx)
-    if (!loaded) return
+
+    const bookKey = options.bookUrl.value
+    const intent = new AbortController()
+    pendingPlayback = intent
+    let loaded: LoadedChapterInput | null = null
+    try {
+      loaded = await options.loadChapterForReadAloud(arrayIndex, intent.signal)
+    } catch (error) {
+      if (!intent.signal.aborted && !onUnavailable) throw error
+    } finally {
+      if (pendingPlayback === intent) pendingPlayback = undefined
+    }
+    if (intent.signal.aborted || options.bookUrl.value !== bookKey || !options.isTextMode.value) return
+    if (!loaded) {
+      onUnavailable?.()
+      return
+    }
+    if (loaded.bookKey !== bookKey) return
+    cacheLoadedChapter(loaded)
     store.setProgressOwner('readAloud')
-    await controller.start(loaded, { startOffset: options.currentChapterPos.value })
+    if (start.paragraphIndex !== undefined && !panelOpen.value) openPanel()
+    await controller.start(loaded, start)
   }
 
-  async function playFromParagraph(paragraphIndex: number, targetChapterIndex?: number) {
-    if (!options.isTextMode.value || options.catalog.value.length === 0) return
-    stopPreview()
-    followPausedByScroll.value = false
-    const idx = targetChapterIndex ?? options.currentChapterIndex.value
-    const loaded = await ensureChapterInput(idx)
-    if (!loaded) return
-    store.setProgressOwner('readAloud')
-    if (!panelOpen.value) {
-      panelOpen.value = true
-      if (capabilitiesStatus.value === 'idle') {
-        void refreshCapabilities()
-      }
-    }
-    await controller.start(loaded, { paragraphIndex })
+  function playFromCurrentPosition(
+    arrayIndex = options.currentChapterIndex.value,
+    startOffset = options.currentChapterPos.value,
+    onUnavailable?: () => void,
+  ) {
+    return startPlayback(arrayIndex, { startOffset }, onUnavailable)
+  }
+
+  function playFromParagraph(paragraphIndex: number, targetChapterIndex = options.currentChapterIndex.value) {
+    return startPlayback(targetChapterIndex, { paragraphIndex })
   }
 
   async function togglePlayPause() {
@@ -492,37 +502,41 @@ export function useReadAloud(options: UseReadAloudOptions) {
   }
 
   function pause() {
+    cancelPendingPlayback()
     controller.pause()
   }
 
   async function resume() {
+    cancelPendingPlayback()
     stopPreview()
     store.setProgressOwner('readAloud')
     await controller.resume()
   }
 
   async function retry() {
+    cancelPendingPlayback()
     stopPreview()
     store.setProgressOwner('readAloud')
     await controller.retry()
   }
 
   async function stop(flush = true): Promise<void> {
+    cancelPendingPlayback()
     stopPreview()
     clearSleepTimer()
     followPausedByScroll.value = false
+    loadedChapterCache.clear()
     if (isActive.value || store.progressOwner === 'readAloud') {
       controller.stop()
-      // 保存在发起时已同步取走朗读的最终进度快照；先归还写入权，否则网络往返期间的目录跳转会被忽略
-      const saved = flushCurrentProgress(flush)
-      store.setProgressOwner('scroll')
-      await saved
+      await finishReadAloudProgress(flush)
     }
   }
 
   function stopSyncForPageHide() {
+    cancelPendingPlayback()
     stopPreview()
     clearSleepTimer()
+    loadedChapterCache.clear()
     if (isActive.value || store.progressOwner === 'readAloud') {
       controller.stop()
       store.flushBookProgressBeacon()
@@ -531,11 +545,13 @@ export function useReadAloud(options: UseReadAloudOptions) {
   }
 
   async function prevSegment() {
+    cancelPendingPlayback()
     stopPreview()
     await controller.prevSegment()
   }
 
   async function nextSegment() {
+    cancelPendingPlayback()
     stopPreview()
     await controller.nextSegment()
   }
@@ -566,22 +582,14 @@ export function useReadAloud(options: UseReadAloudOptions) {
 
   // P1 Audition: completely isolated from controller & bookStore progress
   function stopPreview() {
-    previewToken++
-    if (isPreviewing.value) {
-      isPreviewing.value = false
-      if (!isActive.value) {
-        systemEngine.stop()
-        networkEngine.stop()
-      }
-    }
+    cancelPreview?.()
   }
 
   async function previewVoice(sampleText = PREVIEW_SAMPLE_TEXT) {
     previewError.value = null
-    if (isPlayingOrBuffering.value) {
-      pause()
-    }
+    cancelPendingPlayback()
     stopPreview()
+    controller.pauseForPreview()
 
     const token = ++previewToken
     isPreviewing.value = true
@@ -614,16 +622,21 @@ export function useReadAloud(options: UseReadAloudOptions) {
     const unsubNeeds = engine.on('needsUserAction', (ev) => {
       if (ev.generation !== gen || token !== previewToken) return
       previewError.value = '浏览器阻止了试听自动播放，请再次点击试听'
-      cleanup()
+      stopPreview()
     })
 
     function cleanup() {
       unsubEnd()
       unsubErr()
       unsubNeeds()
-      if (token === previewToken) {
-        isPreviewing.value = false
-      }
+      cancelPreview = undefined
+      isPreviewing.value = false
+    }
+
+    cancelPreview = () => {
+      previewToken++
+      cleanup()
+      engine.stop()
     }
 
     try {
@@ -650,10 +663,9 @@ export function useReadAloud(options: UseReadAloudOptions) {
   // Reset controller if book changes
   watch(options.bookUrl, (nextUrl, prevUrl) => {
     if (prevUrl && nextUrl !== prevUrl) {
-      loadedChapterCache.clear()
       void stop(true)
     }
-  })
+  }, { flush: 'sync' })
 
   // Reset if mode leaves text (e.g. switched to comic/audio/video)
   watch(options.isTextMode, (textMode) => {
@@ -661,7 +673,7 @@ export function useReadAloud(options: UseReadAloudOptions) {
       panelOpen.value = false
       void stop(true)
     }
-  })
+  }, { flush: 'sync' })
 
   // Reload defaults cleanly if storage key external changes happen before mount
   if (!settings.value.version) {
@@ -669,12 +681,12 @@ export function useReadAloud(options: UseReadAloudOptions) {
   }
 
   function dispose() {
+    cancelPendingPlayback()
     stopPreview()
     clearSleepTimer()
     if (isActive.value || store.progressOwner === 'readAloud') {
       controller.stop()
-      void store.saveBookProgress()
-      store.setProgressOwner('scroll')
+      void finishReadAloudProgress()
     }
     unsubSnapshot()
     unsubProgress()
@@ -733,6 +745,7 @@ export function useReadAloud(options: UseReadAloudOptions) {
     retry,
     stop,
     stopSyncForPageHide,
+    cancelPendingPlayback,
     prevSegment,
     nextSegment,
     updateSettings,

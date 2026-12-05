@@ -244,9 +244,7 @@ export class ReadAloudController {
   ): Promise<void> {
     if (this.disposed) return
 
-    const bookChanged =
-      this.currentBookKey !== null && this.currentBookKey !== chapter.bookKey
-    const gen = this.beginNewGeneration(/* clearCache */ bookChanged)
+    const gen = this.beginNewGeneration(true)
     const signal = this.sessionAbort!.signal
     this.currentBookKey = chapter.bookKey
     this.status = 'preparing'
@@ -262,8 +260,8 @@ export class ReadAloudController {
     const located =
       options.paragraphIndex !== undefined
         ? locateSegmentByParagraph(plan, options.paragraphIndex)
-        : options.startOffset !== undefined
-          ? locateSegmentByOffset(plan, options.startOffset)
+        : options.startOffset !== undefined && !plan.approximate
+          ? locateSegmentByOffset(plan, Math.abs(options.startOffset))
           : plan.segments.length > 0
             ? {
                 paragraphIndex: plan.segments[0].paragraphIndex,
@@ -306,8 +304,6 @@ export class ReadAloudController {
     chapter: LoadedChapterInput,
     options: StartPlaybackOptions = {},
   ): Promise<void> {
-    this.speculativeChapter = null
-    this.speculativeLoadingKey = null
     return this.start(chapter, options)
   }
 
@@ -341,6 +337,16 @@ export class ReadAloudController {
     this.pauseReason = 'user'
     this.emitCursorProgress('paused', eventTime)
     this.emitSnapshot()
+  }
+
+  pauseForPreview(): void {
+    this.pause()
+    if (this.status === 'paused' && this.pausedDuringActivePlayback) {
+      // Audition reuses the engine, so the book's paused audio cannot be resumed.
+      this.beginNewGeneration(false, false)
+      this.pausedDuringActivePlayback = false
+      this.emitSnapshot()
+    }
   }
 
   async resume(): Promise<void> {
@@ -387,7 +393,7 @@ export class ReadAloudController {
 
   private async restartCurrent(): Promise<void> {
     const retryChapterIdx = this.failedChapterIndex ?? this.pendingChapterIndex
-    const gen = this.beginNewGeneration(/* clearCache */ false)
+    const gen = this.beginNewGeneration(false, false)
     const signal = this.sessionAbort!.signal
     this.error = null
     this.pauseReason = null
@@ -416,7 +422,7 @@ export class ReadAloudController {
     const eventTime = this.now()
     const stopProgress = this.computeCurrentProgressSnapshot('stopped', eventTime)
 
-    this.beginNewGeneration(/* clearCache */ false)
+    this.beginNewGeneration(true)
     this.status = 'idle'
     this.pauseReason = null
     this.error = null
@@ -683,8 +689,9 @@ export class ReadAloudController {
     return this.selectEngine(this.settings.engine)
   }
 
-  private beginNewGeneration(clearSpeculative: boolean): number {
+  private beginNewGeneration(clearSpeculative: boolean, resetRetryBudget = true): number {
     this.generation++
+    if (resetRetryBudget) this.rateLimitRetries = 0
     this.clearRateLimitTimer()
     if (this.sessionAbort) {
       this.sessionAbort.abort()
@@ -692,10 +699,8 @@ export class ReadAloudController {
     this.sessionAbort = new AbortController()
     this.systemEngine.stop()
     this.networkEngine.stop()
-    if (clearSpeculative) {
-      this.speculativeChapter = null
-      this.speculativeLoadingKey = null
-    }
+    this.speculativeLoadingKey = null
+    if (clearSpeculative) this.speculativeChapter = null
     return this.generation
   }
 
@@ -708,7 +713,7 @@ export class ReadAloudController {
     const engine = this.activeEngine()
     const speakOpts = toSpeakOptions(this.settings, this.clientId)
 
-    this.status = this.settings.engine === 'system' ? 'playing' : 'buffering'
+    this.status = this.settings.engine === 'system' ? 'preparing' : 'buffering'
     this.pausedDuringActivePlayback = false
     this.emitSnapshot()
 
@@ -768,7 +773,7 @@ export class ReadAloudController {
 
     void this.chapterLoader(nextIndex, signal)
       .then((loaded) => {
-        if (this.speculativeLoadingKey === cacheKey) {
+        if (gen === this.generation && this.speculativeLoadingKey === cacheKey) {
           this.speculativeLoadingKey = null
         }
         if (this.disposed || gen !== this.generation || signal.aborted || !loaded) return
@@ -791,7 +796,7 @@ export class ReadAloudController {
         }
       })
       .catch(() => {
-        if (this.speculativeLoadingKey === cacheKey) {
+        if (gen === this.generation && this.speculativeLoadingKey === cacheKey) {
           this.speculativeLoadingKey = null
         }
         // Speculative prefetch errors are intentionally swallowed until real chapter transition.
@@ -867,7 +872,6 @@ export class ReadAloudController {
     if (this.status === 'idle' || this.status === 'ended' || this.status === 'error') return
 
     if (ev.state === 'playing') {
-      this.rateLimitRetries = 0
       this.status = 'playing'
       this.pauseReason = null
       this.pausedDuringActivePlayback = false

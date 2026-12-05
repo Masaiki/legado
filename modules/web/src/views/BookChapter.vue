@@ -271,11 +271,9 @@ const {
 const popCataVisible = ref(false)
 const readSettingsVisible = ref(false)
 
-const onSelectCatalogChapter = async (index: number) => {
+const onSelectCatalogChapter = (index: number) => {
   popCataVisible.value = false
-  if (readAloud.isActive.value) {
-    await readAloud.stop(true)
-  }
+  if (readAloud.isActive.value) void readAloud.stop()
   navigateToChapter(index)
 }
 
@@ -654,11 +652,9 @@ const getContent = (
   )
 }
 
-const reParseCurrentChapter = async () => {
+const reParseCurrentChapter = () => {
   if (catalog.value.length === 0) return
-  if (readAloud.isActive.value) {
-    await readAloud.stop(true)
-  }
+  void readAloud.stop()
   toast.info('正在刷新当前章节正文...')
   getContent(chapterIndex.value, true, 0, true)
 }
@@ -856,6 +852,7 @@ const onVisibilityChange = () => {
 
 const navigateToChapter = (index: number) => {
   if (!catalog.value[index] || store.progressOwner !== 'scroll') return
+  readAloud.cancelPendingPlayback()
   void store.saveBookProgress()
   store.setContentLoading(true)
   getContent(index, true, 0, false, true)
@@ -891,15 +888,13 @@ watch([progressConflict, progressReady], async ([progress, ready]) => {
   }
   store.acceptProgressConflict(progress, index)
   if (wasReadAloudOwner) {
-    const loaded = await loadChapterForReadAloud(index, new AbortController().signal).catch(() => null)
-    if (!isComponentMounted) return
-    if (loaded) {
-      await syncDisplayedChapterForReadAloud(index, loaded)
-      store.setProgressOwner('readAloud')
-      await readAloud.controller.start(loaded, { startOffset: progress.durChapterPos })
-      return
-    }
+    await readAloud.playFromCurrentPosition(index, progress.durChapterPos, () => {
+      void readAloud.stop()
+      getContent(index, true, progress.durChapterPos)
+    })
+    return
   }
+  readAloud.cancelPendingPlayback()
   getContent(index, true, progress.durChapterPos)
 })
 

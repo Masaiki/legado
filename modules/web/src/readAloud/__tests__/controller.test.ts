@@ -455,7 +455,7 @@ describe('ReadAloudController state machine', () => {
       expect(net.playCalls[1].segment.paragraphIndex).toBe(0)
       expect(errors).toHaveLength(0)
 
-      // 进入 playing 后计数清零；连续 4 次 429 时最多自动重试 3 次再报错
+      // 主动跳段开启新的额度；连续 4 次 429 时最多自动重试 3 次再报错
       failuresLeft = 4
       armRateLimit()
       await controller.nextSegment()
@@ -463,6 +463,22 @@ describe('ReadAloudController state machine', () => {
       expect(controller.getSnapshot().status).toBe('error')
       expect(errors.map((e) => e.code)).toEqual(['RATE_LIMITED'])
       expect(net.playCalls).toHaveLength(2 + 4)
+
+      // A new start gets a fresh budget even if the previous intent never recovered.
+      failuresLeft = 1
+      armRateLimit()
+      await controller.start(makeChapter(1, ['新一章。']))
+      expect(controller.getSnapshot().status).toBe('buffering')
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(controller.getSnapshot().status).toBe('playing')
+      expect(net.playCalls).toHaveLength(8)
+
+      // Exhaust the next seek, then use a manual retry to check pause during backoff.
+      failuresLeft = 4
+      armRateLimit()
+      await controller.skipToSegment(0)
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(controller.getSnapshot().status).toBe('error')
 
       // 退避期间暂停会取消定时重试
       failuresLeft = 1
@@ -472,7 +488,7 @@ describe('ReadAloudController state machine', () => {
       controller.pause()
       await vi.advanceTimersByTimeAsync(10_000)
       expect(controller.getSnapshot().status).toBe('paused')
-      expect(net.playCalls).toHaveLength(7)
+      expect(net.playCalls).toHaveLength(13)
 
       controller.dispose()
     } finally {

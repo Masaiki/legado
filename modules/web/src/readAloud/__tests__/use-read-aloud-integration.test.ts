@@ -363,6 +363,172 @@ describe('useReadAloud + bookStore progress ownership integration', () => {
     scope.stop()
   })
 
+  function setupPlayback(
+    loadChapter: (index: number, signal: AbortSignal) => Promise<LoadedChapterInput | null>,
+    currentPos = 0,
+  ) {
+    const store = useBookStore()
+    store.catalog = [0, 1].map(index => ({
+      index, title: String(index), url: String(index), isVolume: false, baseUrl: 'b', bookUrl: 'book-1',
+    }))
+    store.setReadingBook({
+      bookUrl: 'book-1', name: '测试书', author: '', chapterIndex: 0, chapterPos: currentPos,
+    })
+    const save = vi.spyOn(API, 'saveBookProgress').mockResolvedValue({
+      data: { isSuccess: true, errorMsg: '', data: '' },
+      status: 200, headers: new Headers(), config: { url: 'saveBookProgress' },
+    })
+    const sys = new MockEngine('system') as unknown as SystemTtsEngine
+    const net = new MockEngine('network')
+    const controller = new ReadAloudController({ systemEngine: sys, networkEngine: net })
+    const scope = effectScope()
+    const chapterIndex = ref(0)
+    const bookUrl = ref('book-1')
+    const ra = scope.run(() => useReadAloud({
+      isTextMode: ref(true),
+      bookUrl,
+      bookName: ref('测试书'),
+      bookAuthor: ref(''),
+      catalog: ref(store.catalog),
+      currentChapterIndex: chapterIndex,
+      currentChapterPos: ref(currentPos),
+      loadChapterForReadAloud: loadChapter,
+      syncDisplayedChapter: index => { chapterIndex.value = index },
+      systemEngine: sys,
+      networkEngine: net as unknown as NetworkTtsEngine,
+      controller,
+      fetchCapabilities: async () => { throw new Error('fixture has no TTS server') },
+      disableMediaSession: true,
+    }))!
+
+    function finishSegment() {
+      const { segment, generation } = net.playCalls[net.playCalls.length - 1]
+      net.emit('ended', { segmentId: segment.segmentId, generation })
+    }
+    return { store, save, net, ra, scope, finishSegment, bookUrl }
+  }
+
+  it.each(['inexact map', 'legacy body'])('resumes and saves %s at chapter boundaries while playing its paragraphs', async mode => {
+    const paragraphs = ['第一段。', '第二段。']
+    const mapped = makeLoadedChapter(0, paragraphs)
+    if ('offsetMap' in mapped) {
+      mapped.offsetMap.exact = false
+      mapped.offsetMap.paragraphs.forEach(paragraph => { paragraph.exact = false })
+    }
+    const chapter = mode === 'inexact map' ? mapped : {
+      bookKey: 'book-1', chapterIndex: 0, contentRevision: 'legacy', paragraphs, bodyOffset: 0,
+    }
+    const { ra, net, save, scope } = setupPlayback(async index => index === 0 ? chapter : null, 12)
+    try {
+      await ra.playFromCurrentPosition()
+      expect(net.playCalls[0]?.segment.paragraphIndex).toBe(0)
+      await ra.playFromParagraph(1)
+      expect(net.playCalls.at(-1)?.segment.paragraphIndex).toBe(1)
+      await ra.stop()
+      expect(save).toHaveBeenCalled()
+      expect(save.mock.calls.every(([body]) => body.durChapterPos === 0)).toBe(true)
+    } finally {
+      scope.stop()
+    }
+  })
+
+  it('decodes a negative native last-page position when resuming read-aloud', async () => {
+    const { ra, net, scope } = setupPlayback(async index =>
+      index === 0 ? makeLoadedChapter(0, ['第一段。', '第二段。']) : null, -12)
+    try {
+      await ra.playFromCurrentPosition()
+      expect(net.playCalls[0]?.segment.paragraphIndex).toBe(1)
+    } finally {
+      scope.stop()
+    }
+  })
+
+  it.each([false, true])('releases ownership before the final save returns (chapter timer: %s)', async useTimer => {
+    const { ra, store, save, finishSegment, scope } = setupPlayback(async index =>
+      index === 0 ? makeLoadedChapter(0, ['正文。']) : null)
+    let completeSave!: () => void
+    save.mockImplementationOnce(() => new Promise(resolve => {
+      completeSave = () => resolve({
+        data: { isSuccess: true, errorMsg: '', data: '' },
+        status: 200, headers: new Headers(), config: { url: 'saveBookProgress' },
+      })
+    }))
+    try {
+      await ra.playFromCurrentPosition()
+      if (useTimer) ra.setSleepTimer('chapter')
+      finishSegment()
+      await vi.waitFor(() => expect(ra.status.value).toBe(useTimer ? 'idle' : 'ended'))
+      expect(save).toHaveBeenCalled()
+      expect(store.progressOwner).toBe('scroll')
+      await ra.playFromCurrentPosition()
+      completeSave()
+      await store.saveBookProgress()
+      expect(store.progressOwner).toBe('readAloud')
+    } finally {
+      completeSave?.()
+      scope.stop()
+    }
+  })
+
+  it.each(['another chapter', 'stop', 'book change', 'dispose'])('discards late chapter content after %s', async action => {
+    let completeLoad!: (chapter: LoadedChapterInput) => void
+    let firstSignal!: AbortSignal
+    const { ra, store, net, scope, bookUrl } = setupPlayback((index, signal) => {
+      if (index === 1) return Promise.resolve(makeLoadedChapter(1, ['新正文。']))
+      if (index > 1) return Promise.resolve(null)
+      firstSignal = signal
+      return new Promise(resolve => { completeLoad = resolve })
+    })
+    try {
+      const oldStart = ra.playFromCurrentPosition()
+      if (action === 'another chapter') await ra.playFromParagraph(0, 1)
+      else if (action === 'stop') await ra.stop()
+      else if (action === 'book change') bookUrl.value = 'book-2'
+      else scope.stop()
+      completeLoad(makeLoadedChapter(0, ['旧正文。']))
+      await oldStart
+      expect(net.playCalls.map(call => call.segment.chapterIndex)).toEqual(action === 'another chapter' ? [1] : [])
+      expect(store.progressOwner).toBe(action === 'another chapter' ? 'readAloud' : 'scroll')
+      expect(firstSignal.aborted).toBe(true)
+    } finally {
+      scope.stop()
+    }
+  })
+
+  it('restarts the book segment after a preview consumes its paused engine', async () => {
+    const { ra, net, finishSegment, scope } = setupPlayback(async index => makeLoadedChapter(index, ['正文。']))
+    try {
+      await ra.playFromCurrentPosition()
+      await ra.previewVoice('试听。')
+      expect(ra.status.value).toBe('paused')
+      finishSegment()
+      expect(ra.isPreviewing.value).toBe(false)
+      await ra.resume()
+      expect(net.resumeCalls).toBe(0)
+      expect(net.playCalls.map(call => call.segment.bookKey)).toEqual(['book-1', '__preview__', 'book-1'])
+      expect(ra.status.value).toBe('playing')
+    } finally {
+      scope.stop()
+    }
+  })
+
+  it('discards prefetched chapter content when playback stops', async () => {
+    let nextText = '原来的下一章。'
+    const load = vi.fn(async (index: number) => makeLoadedChapter(index, [index === 0 ? '正文。' : nextText]))
+    const { ra, net, finishSegment, scope } = setupPlayback(load)
+    try {
+      await ra.playFromCurrentPosition()
+      await vi.waitFor(() => expect(load.mock.calls.some(([index]) => index === 1)).toBe(true))
+      await ra.stop()
+      nextText = '刷新的下一章。'
+      await ra.playFromCurrentPosition()
+      finishSegment()
+      await vi.waitFor(() => expect(net.playCalls.at(-1)?.segment.spokenText).toBe(nextText))
+    } finally {
+      scope.stop()
+    }
+  })
+
   it('wires Media Session metadata, playbackState, and action handlers cleanly', () => {
     const handlers = new Map<string, (() => void) | null>()
     const fakeMediaSession: MediaSessionLike = {
