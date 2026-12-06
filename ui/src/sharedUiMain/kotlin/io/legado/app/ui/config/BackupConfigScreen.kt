@@ -1,10 +1,6 @@
 package io.legado.app.ui.config
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import io.legado.app.constant.PreferKey
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.ui.compose.preference.PreferenceScreen
@@ -27,8 +23,6 @@ import legado.ui.generated.resources.restore_ignore
 import legado.ui.generated.resources.restore_ignore_summary
 import legado.ui.generated.resources.restore_summary
 import legado.ui.generated.resources.sub_dir
-import legado.ui.generated.resources.sync_book_progress_plus_s
-import legado.ui.generated.resources.sync_book_progress_plus_t
 import legado.ui.generated.resources.sync_book_progress_s
 import legado.ui.generated.resources.sync_book_progress_t
 import legado.ui.generated.resources.web_dav_account
@@ -65,12 +59,6 @@ fun BackupConfigScreen(
     onWebDavConfigChanged: () -> Unit,
     editDialogWidthFraction: Float = 1f,
 ) {
-    // syncBookProgress -> syncBookProgressPlus 依赖联动（复刻 android:dependency）
-    // AppConfigProviders.get().syncBookProgress 替代原 AppConfig.syncBookProgress (跨平台 provider 注入)
-    var syncBookProgress by remember {
-        mutableStateOf(AppConfigProviders.get().syncBookProgress)
-    }
-
     val titleWebDavSet = stringResource(Res.string.web_dav_set)
     val titleWebDavUrl = stringResource(Res.string.web_dav_url)
     val titleWebDavAccount = stringResource(Res.string.web_dav_account)
@@ -79,8 +67,6 @@ fun BackupConfigScreen(
     val titleDeviceName = stringResource(Res.string.webdav_device_name)
     val titleSyncProgress = stringResource(Res.string.sync_book_progress_t)
     val summarySyncProgress = stringResource(Res.string.sync_book_progress_s)
-    val titleSyncProgressPlus = stringResource(Res.string.sync_book_progress_plus_t)
-    val summarySyncProgressPlus = stringResource(Res.string.sync_book_progress_plus_s)
     val titleBackupRestore = stringResource(Res.string.backup_restore)
     val titleBackupPath = stringResource(Res.string.book_tree_uri_t)
     val titleBackup = stringResource(Res.string.backup)
@@ -143,14 +129,6 @@ fun BackupConfigScreen(
                 title = titleSyncProgress,
                 summary = summarySyncProgress,
                 defaultValue = true,
-                onCheckedChange = { syncBookProgress = it },
-            )
-            switchPreference(
-                prefKey = PreferKey.syncBookProgressPlus,
-                title = titleSyncProgressPlus,
-                summary = summarySyncProgressPlus,
-                defaultValue = false,
-                enabled = syncBookProgress,
             )
 
             preferenceCategory(titleBackupRestore)

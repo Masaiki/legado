@@ -4,12 +4,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.legado.app.constant.AppLog
+import io.legado.app.constant.PreferKey
 import io.legado.app.constant.EventBus
 import io.legado.app.constant.Status
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.data.entities.BookProgress
 import io.legado.app.help.AppWebDavShared
+import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.book.BookChapterLoader
 import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.book.readSimulating
@@ -19,6 +22,7 @@ import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.AudioPlayShared
+import io.legado.app.model.chapter.ChapterProgressStore
 import io.legado.app.model.chapter.SelectionCommitResult
 import io.legado.app.model.Lrc
 import io.legado.app.model.audioCoverFallback
@@ -33,6 +37,7 @@ import io.legado.app.utils.FlowBus
 import io.legado.app.utils.postEvent
 import io.legado.app.utils.systemNanoTime
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
@@ -296,6 +301,7 @@ class AudioPlayScreenModel : ScreenModel {
         val replaceTarget = acceptedContentKey != key
         if (!replaceTarget && locateIndex == null) return
         AudioPlayShared.progressGate().withLockBlocking {
+            dismissSyncProgressLocked()
             acceptedContentKey = key
             AudioPlayShared.tocRequestGeneration = tocGeneration
             pendingLocateIndex = locateIndex
@@ -358,7 +364,7 @@ class AudioPlayScreenModel : ScreenModel {
             }
         } else if (catalogReady) {
             takePendingLocate()?.let { (index, pos) ->
-                applyLocate(index, pos, fromToc = false)
+                selectChapter(index, pos)
             }
         }
     }
@@ -380,15 +386,11 @@ class AudioPlayScreenModel : ScreenModel {
         return index to pendingLocatePos
     }
 
-    /** 现有轻量定位路径: 切章跳转 / 仅位置调整; READY 真同章已在接纳入口去重,
-     *  提交后的目录选章即使章号与预置值相等也实际启动 (不把预置数字当 no-op)。 */
-    private fun applyLocate(index: Int, pos: Int, fromToc: Boolean) {
-        when {
-            index != AudioPlayShared.durChapterIndex ->
-                AudioPlayShared.skipTo(index, pos)
-            fromToc -> AudioPlayShared.skipTo(index, pos)
-            pos != AudioPlayShared.durChapterPos -> AudioPlayShared.adjustProgress(pos)
-        }
+    /** 显式定位只在真正的同章 READY 时直接 seek；否则交给装源后的进度保存。 */
+    fun selectChapter(index: Int, pos: Int, restart: Boolean = false): Boolean {
+        dismissSyncProgress()
+        return if (restart) AudioPlayShared.skipTo(index, pos)
+        else AudioPlayShared.locateProgress(index, pos)
     }
 
     /**
@@ -402,6 +404,7 @@ class AudioPlayScreenModel : ScreenModel {
             return
         }
         directUrl = route.url
+        dismissSyncProgress()
         // 与书籍目标交接同一顺序: 先捕获旧书最后进度 → 旧初始化退休 → 落库 → 接纳直投 → 起播
         val handoffSnapshot = AudioPlayShared.progressSnapshot(forHandoff = true)
         val previousInit = initJob
@@ -413,6 +416,9 @@ class AudioPlayScreenModel : ScreenModel {
             if (handoffSnapshot != null) {
                 withContext(NonCancellable) {
                     AudioPlayShared.saveReadSnapshot(handoffSnapshot)
+                }
+                if (!handoffSnapshot.book.isNotShelf) Coroutine.async {
+                    ChapterProgressStore.uploadSaved(handoffSnapshot.book.bookUrl)
                 }
             }
             withContext(mainDispatcher) {
@@ -492,7 +498,10 @@ class AudioPlayScreenModel : ScreenModel {
                 }
                 val previousInitJob = initJob
                 // 换内容时先关闭旧普通写权; 交接票据仍完成旧内容最后保存。
-                if (replaceContent) AudioPlayShared.invalidateProgressWrite()
+                if (replaceContent) {
+                    dismissSyncProgress()
+                    AudioPlayShared.invalidateProgressWrite()
+                }
                 previousInitJob?.cancel()
                 initJob = scope.launch {
                     // 1) 旧初始化真正退休 (含其在飞装载/挂起云拉取)
@@ -501,6 +510,9 @@ class AudioPlayScreenModel : ScreenModel {
                     if (handoffSnapshot != null) {
                         withContext(NonCancellable) {
                             AudioPlayShared.saveReadSnapshot(handoffSnapshot)
+                        }
+                        if (!handoffSnapshot.book.isNotShelf) Coroutine.async {
+                            ChapterProgressStore.uploadSaved(handoffSnapshot.book.bookUrl)
                         }
                     }
                     // 目录选章进度提交: 旧内容保存与退休完成后、新书装载前——owner 门禁
@@ -645,29 +657,17 @@ class AudioPlayScreenModel : ScreenModel {
                             ).withSourceEntries()
                         }
                         if (AudioPlayShared.status == Status.STOP) {
-                            postEvent(EventBus.AUDIO_LOADING, false)
-                            AudioPlayShared.loadOrUpPlayUrl()
+                            if (pendingLocateIndex == null) {
+                                postEvent(EventBus.AUDIO_LOADING, false)
+                                AudioPlayShared.loadOrUpPlayUrl()
+                            } else {
+                                PreferenceProviders.get().putString(PreferKey.lastMediaPlayBookUrl, book.bookUrl)
+                            }
                         }
                         true
                     }
                     if (!accepted) return@launch
-                    // 同步云端进度: 挂本次初始化的子任务, 被新初始化取代时随之取消, 旧云结果不能改新书
-                    if (AudioPlayShared.inBookshelf) {
-                        launch {
-                            AppWebDavShared.syncProgress(
-                                book = book,
-                                manual = false,
-                                onNewProgress = { progress ->
-                                    if (AudioPlayShared.book?.bookUrl == book.bookUrl &&
-                                        progress.durChapterIndex < book.simulatedTotalChapterNum()
-                                    ) {
-                                        AudioPlayShared.setProgress(progress)
-                                        Toasters.get().toast("已同步最新音频播放进度")
-                                    }
-                                }
-                            )
-                        }
-                    }
+                    if (pendingLocateIndex == null && event.tocCommit == null) pullCloudProgress(book)
                     // 书签/路由定位: 目录已提交且本目标仍是当前内容时, 取最新一次待定位施加
                     // (初始定位与后到的同书定位走同一字段; 被新初始化取代后不施加)
                     if (routeKey != null && acceptedContentKey == routeKey) {
@@ -690,12 +690,14 @@ class AudioPlayScreenModel : ScreenModel {
                             }
                             if (pendingLocateGeneration == commitGeneration && pendingLocateIndex == commitIndex) {
                                 takePendingLocate()?.let { (index, pos) ->
-                                    applyLocate(index, pos, fromToc = true)
+                                    selectChapter(index, pos, restart = true)
                                 }
                             }
                         } else {
                             takePendingLocate()?.let { (index, pos) ->
-                                applyLocate(index, pos, fromToc = false)
+                                if (!selectChapter(index, pos) && AudioPlayShared.status == Status.STOP) {
+                                    AudioPlayShared.loadOrUpPlayUrl()
+                                }
                             }
                         }
                     }
@@ -723,9 +725,15 @@ class AudioPlayScreenModel : ScreenModel {
                 }
             }
 
-            AudioPlayUiEvent.Prev -> AudioPlayShared.prev()
+            AudioPlayUiEvent.Prev -> {
+                dismissSyncProgress()
+                AudioPlayShared.prev()
+            }
 
-            AudioPlayUiEvent.Next -> AudioPlayShared.next()
+            AudioPlayUiEvent.Next -> {
+                dismissSyncProgress()
+                AudioPlayShared.next()
+            }
 
             AudioPlayUiEvent.ChangePlayMode -> AudioPlayShared.changePlayMode()
 
@@ -784,6 +792,81 @@ class AudioPlayScreenModel : ScreenModel {
         return list
     }
 
+    private var cloudProgressJob: Job? = null
+    private val _progressConflict = MutableStateFlow<BookProgress?>(null)
+    val progressConflict = _progressConflict.asStateFlow()
+
+    private var hasEntered = false
+
+    fun syncProgressOnResume() {
+        val resumed = hasEntered
+        hasEntered = true
+        if (resumed && pendingLocateIndex == null) {
+            AudioPlayShared.progressSnapshot()?.book?.takeIf {
+                BookContentKey(it.bookUrl, it.origin) == acceptedContentKey
+            }?.let(::pullCloudProgress)
+        }
+    }
+
+    private fun pullCloudProgress(book: Book) {
+        if (book.isNotShelf) return
+        val gate = AudioPlayShared.progressGate()
+        val key = BookContentKey(book.bookUrl, book.origin)
+        val job = gate.withLockBlocking {
+            if (acceptedContentKey != key || AudioPlayShared.book !== book || pendingLocateIndex != null) {
+                return@withLockBlocking null
+            }
+            val index = AudioPlayShared.durChapterIndex
+            cloudProgressJob?.cancel()
+            scope.launch(start = CoroutineStart.LAZY) {
+                val query = coroutineContext[Job] ?: return@launch
+                AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
+                    gate.withLockBlocking {
+                        if (cloudProgressJob === query && query.isActive && pendingLocateIndex == null &&
+                            AudioPlayShared.book === book && acceptedContentKey == key &&
+                            AudioPlayShared.durChapterIndex == index && cloud.belongsTo(book)
+                        ) {
+                            val local = BookProgress(book).copy(
+                                durChapterIndex = index,
+                                durChapterPos = AudioPlayShared.durChapterPos,
+                            )
+                            if (cloud.isNewerReadingProgressThan(local)) _progressConflict.value = cloud
+                        }
+                    }
+                })
+            }.also { cloudProgressJob = it }
+        }
+        job?.start()
+    }
+
+    fun confirmSyncProgress(progress: BookProgress) {
+        val book = AudioPlayShared.book ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(book)) return
+        dismissSyncProgress()
+        AudioPlayShared.setProgress(progress)
+    }
+
+    fun keepLocalProgress(progress: BookProgress) {
+        val book = AudioPlayShared.book ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(book)) return
+        val snapshot = AudioPlayShared.progressSnapshot()
+        dismissSyncProgress()
+        Coroutine.async {
+            if (snapshot != null) ChapterProgressStore.keepLocal(snapshot, progress)
+            else ChapterProgressStore.keepSavedLocal(book.bookUrl, progress)
+        }.onError { AppLog.put("保留音频进度失败", it) }
+    }
+
+    fun dismissSyncProgress() {
+        AudioPlayShared.progressGate().withLockBlocking { dismissSyncProgressLocked() }
+    }
+
+    private fun dismissSyncProgressLocked() {
+        cloudProgressJob?.cancel()
+        cloudProgressJob = null
+        _progressConflict.value = null
+    }
+
     override fun onPreRemoved() {
         // 导航 pop 动画开始前先落库音频进度 (对照原版返回键按下即保存): 不等动画播完后的
         // retain → onCleared; 音频后台继续播时此处存的是退出界面瞬间进度, onCleared 的
@@ -806,7 +889,7 @@ class AudioPlayScreenModel : ScreenModel {
             Coroutine.async {
                 // 退出最终落库: 很小的不可取消段 (只写库), 之后才上云
                 withContext(NonCancellable) { AudioPlayShared.saveReadSnapshot(snapshot) }
-                AppWebDavShared.syncProgress(book = snapshot.book, manual = false)
+                ChapterProgressStore.uploadSaved(snapshot.book.bookUrl)
             }.onError {
                 AppLog.put("上传音频进度失败\n${it.message}", it)
             }

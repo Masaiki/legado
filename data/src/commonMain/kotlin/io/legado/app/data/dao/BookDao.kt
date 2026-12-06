@@ -172,10 +172,18 @@ interface BookDao {
 
     /**
      * 仅 PATCH 当前章节定位 (目录选章节跳阅读). 整行 update 会冲掉并发写入的其他列,
-     * 也会与阅读退出时的 [updateProgress] 互相覆盖.
+     * 也会与阅读退出时的 [updateProgress] 互相覆盖。
+     * 仅用户主动选章传移动时间，目录重扫映射序号时仍保留已有时间。
      */
-    @Query("update books set durChapterIndex = :index, durChapterPos = :pos where bookUrl = :bookUrl")
-    suspend fun upDurChapter(bookUrl: String, index: Int, pos: Int)
+    @Query(
+        """update books set
+            durChapterTime = case
+                when :movedAt is not null and (durChapterIndex != :index or abs(durChapterPos) != abs(:pos))
+                then max(:movedAt, min(durChapterTime, 9223372036854775806) + 1)
+                else durChapterTime end,
+            durChapterIndex = :index, durChapterPos = :pos where bookUrl = :bookUrl"""
+    )
+    suspend fun upDurChapter(bookUrl: String, index: Int, pos: Int, movedAt: Long? = null)
 
     /** 目录重扫后当前章按地址映射换了序号: 只 PATCH 序号, 标题随 [updateTocInfo] 一并写入。 */
     @Query("update books set durChapterIndex = :index where bookUrl = :bookUrl")

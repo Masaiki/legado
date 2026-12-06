@@ -1863,4 +1863,9 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="dialog_preview_group_dialog">对话框</string>
     <string name="dialog_preview_group_sheet">底部弹层</string>
     <string name="dialog_preview_group_base">基础形制</string>
+    <string name="reading_progress_title">阅读进度</string>
+    <string name="reading_progress_message">另一设备在 %1$s 读到《%2$s》，当前在《%3$s》</string>
+    <string name="reading_progress_jump">跳过去</string>
+    <string name="reading_progress_keep">留在这里</string>
+    <string name="reading_progress_chapter">第 %1$d 章</string>
 </resources>

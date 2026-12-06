@@ -20,7 +20,7 @@ class ReadBookInitStateTest {
         assertTrue(state.shouldDropChapterList)
         assertTrue(state.shouldResetProgress)
         assertEquals(7, state.chapterIndex)
-        assertEquals(123, state.chapterPosition)
+        assertEquals(POSITION_PENDING_PAGE, state.chapterPosition)
     }
 
     @Test

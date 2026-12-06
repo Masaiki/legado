@@ -11,6 +11,7 @@ import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.AppWebDavShared
 import io.legado.app.help.FileUtilsCommon
 import io.legado.app.help.book.addType
+import io.legado.app.help.book.adoptCloudProgressForNewBook
 import io.legado.app.help.book.requireNoConflictingShelfBook
 import io.legado.app.help.book.archiveName
 import io.legado.app.help.book.isArchive
@@ -482,6 +483,7 @@ object FileBookRemoteImportShared {
             requireNoDuplicateShelfBook(book)
             return book.apply {
                 FileBook.upBookInfo(this)
+                adoptCloudProgressForNewBook()
                 bookDao.insert(this@apply)
             }
         }
@@ -492,6 +494,7 @@ object FileBookRemoteImportShared {
         val saved = if (dbBook == null) {
             book.apply {
                 FileBook.upBookInfo(this)
+                adoptCloudProgressForNewBook()
                 bookDao.insert(this@apply)
             }
         } else {
@@ -506,6 +509,7 @@ object FileBookRemoteImportShared {
                 // 远端取到的封面随本次导入带入 (临时书原有封面不被空值覆盖)
                 book.coverUrl?.let { this.coverUrl = it }
                 FileBook.upBookInfo(this)
+                adoptCloudProgressForNewBook()
                 bookDao.update(this@apply)
             }
         }

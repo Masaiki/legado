@@ -10,7 +10,6 @@ import platform.posix.CLOCK_MONOTONIC
 import platform.posix.CLOCK_REALTIME
 import platform.posix.clock_gettime
 import platform.posix.localtime_r
-import platform.posix.time
 import platform.posix.time_tVar
 import platform.posix.timespec
 import platform.posix.tm
@@ -93,7 +92,7 @@ actual fun formatTimeOfDay(epochMillis: Long): String {
  * 获取当前本地时区偏移量 (毫秒)。
  *
  * POSIX localtime_r (iOS/鸿蒙共用, nativeMain 不依赖平台专属 API, 与 clock_gettime 同模式):
- * 1. time() 取当前 epoch 秒
+ * 1. 取目标时间戳的 epoch 秒
  * 2. localtime_r 换算为本地钟面时间 (已含 DST)
  * 3. 把本地钟面时间按 UTC 解释回算 epoch 秒 (days_from_civil 反算)
  * 4. 差值即本地偏移 (标准时 + 夏令时), 与 NSTimeZone.localTimeZone.secondsFromGMT 等价
@@ -101,20 +100,22 @@ actual fun formatTimeOfDay(epochMillis: Long): String {
  * 失败 (localtime_r 返回 null) 时回退 0 (UTC), 不抛异常。
  * public: core 的 AppLogHost 与 foundation 内部共用同一份换算 (跨模块 internal 不可见)。
  */
+fun currentLocalOffsetMillis(): Long = localOffsetMillisAt(systemCurrentTimeMillis())
+
 @OptIn(ExperimentalForeignApi::class)
-fun currentLocalOffsetMillis(): Long = memScoped {
-    val now = alloc<time_tVar>()
-    time(now.ptr)
+internal fun localOffsetMillisAt(epochMillis: Long): Long = memScoped {
+    val instant = alloc<time_tVar>()
+    instant.value = epochMillis.floorDiv(1_000L).convert()
     val tm = alloc<tm>()
-    if (localtime_r(now.ptr, tm.ptr) == null) return@memScoped 0L
+    if (localtime_r(instant.ptr, tm.ptr) == null) return@memScoped 0L
     // tm 字段是 Int (Darwin/Linux 绑定一致): tm_year 自 1900, tm_mon 0 起
     val localAsUtc = daysFromCivil(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday) * 86_400L +
         tm.tm_hour * 3_600L + tm.tm_min * 60L + tm.tm_sec
-    (localAsUtc - now.value) * 1_000L
+    (localAsUtc - instant.value) * 1_000L
 }
 
 /** 纯 Kotlin 公历换算: epoch 毫秒 → (year, month, day) (基于 [civilFromDays])。 */
-private fun epochToYmd(epochMillis: Long): Triple<Int, Int, Int> {
+internal fun epochToYmd(epochMillis: Long): Triple<Int, Int, Int> {
     val days = epochMillis.floorDiv(86_400_000L).toInt()
     // days 自 1970-01-01 起; civilFromDays 接受自 1970-01-01 起的天数
     return civilFromDays(days.toLong())

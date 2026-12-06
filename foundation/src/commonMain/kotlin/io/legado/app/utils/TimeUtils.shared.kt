@@ -53,6 +53,6 @@ expect fun midnightSecFromDayKey(dayKey: Int): Long
 
 /**
  * 将 epoch 毫秒格式化为本地时区 HH:mm (漫画信息条用)。
- * JVM 半区用 java.util.Calendar 本地时区; native 半区按 UTC 简化 (与 yearMonthDayFromMillis 一致)。
+ * JVM 使用本地 Calendar，原生实现使用系统本地时区偏移。
  */
 expect fun formatTimeOfDay(epochMillis: Long): String

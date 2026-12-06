@@ -32,6 +32,7 @@ import io.legado.app.ui.book.video.VideoPlayerScreenContent
 import io.legado.app.ui.compose.component.AlertButton
 import io.legado.app.ui.compose.component.AppAlertDialog
 import io.legado.app.ui.compose.component.OverflowMenu
+import io.legado.app.ui.compose.component.ReadingProgressDialog
 import io.legado.app.ui.compose.platform.AppBackHandler
 import io.legado.app.ui.compose.platform.AppShortcutHandler
 import io.legado.app.ui.compose.platform.MediaKeyLongPressState
@@ -136,17 +137,26 @@ fun VideoPlayRoute(
         onEnter = { screenModel.onResume() },
         onLeave = { screenModel.onPause() },
     )
+    val syncProgress by screenModel.shared.progressConflict.collectAsState()
+    syncProgress?.takeIf { progress -> screenModel.shared.curBook?.let(progress::belongsTo) == true }?.let { progress ->
+        ReadingProgressDialog(
+            cloud = progress,
+            localIndex = state.curChapterIndex,
+            chapters = state.chapters,
+            onJump = { screenModel.shared.confirmSyncProgress(progress) },
+            onKeep = { screenModel.keepLocalProgress(progress) },
+            onDismiss = screenModel.shared::dismissSyncProgress,
+        )
+    }
+
 
     // 订阅子页结果回填 (对照 Activity bookInfoResult/sourceEditResult)
     LaunchedEffect(Unit) {
         navigator.resultsFor(entry.id).collect { result ->
             when (result.key) {
                 RouteResults.TOC -> {
-                    // 目录/书签回传当前书章位并加载章节 (保留本页原有进度保存时点)
+                    // 目录/书签回传与选集点击使用同一装载路径，媒体章节发布后保存并同步。
                     (result.payload as? RouteResultPayload.Toc)?.let { toc ->
-                        // 本页目录/书签回传是用户显式章节选择: 与选集点击同源登记 carrier
-                        // 后走既有 loadChapter 注册 (接受即取消在飞 initJob); persistProgress=
-                        // false 避免覆盖刚写入的 durChapterPos, 负值 = 片尾编码原样保留
                         screenModel.onRouteChapterSelected(toc.chapterIndex, toc.chapterPos)
                     }
                 }

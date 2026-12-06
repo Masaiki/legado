@@ -16,10 +16,8 @@ import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -193,14 +191,39 @@ object ChapterProgressStore {
     }
 
     /** 快照版 [save]: 交接时固定旧书/章/位置, 不读任何"当前书"状态。 */
-    suspend fun save(snapshot: ChapterProgressSnapshot) =
+    suspend fun save(snapshot: ChapterProgressSnapshot, acceptedCloudTime: Long? = null) =
         saveProgress(
             snapshot.book,
             snapshot.durChapterPos,
             snapshot.chapterUrl,
             snapshot.stillCurrent,
             snapshot.writeTicket,
+            acceptedCloudTime = acceptedCloudTime,
         )
+
+    /** 确认保留当前快照，先落库确认时间，再主动覆盖云进度。 */
+    suspend fun keepLocal(snapshot: ChapterProgressSnapshot, cloud: BookProgress) {
+        if (!cloud.belongsTo(snapshot.book) || snapshot.book.isNotShelf) return
+        if (saveProgress(
+                snapshot.book, snapshot.durChapterPos, snapshot.chapterUrl,
+                snapshot.stillCurrent, snapshot.writeTicket, keptAgainst = cloud,
+            )
+        ) uploadSaved(snapshot.book.bookUrl, force = true)
+    }
+
+    /** 播放器尚未就绪时的位置仍在库里，以已保存的位置确认。 */
+    suspend fun keepSavedLocal(bookUrl: String, cloud: BookProgress) {
+        val db = AppDbProviders.get()
+        val kept = db.runInTransactionSuspending {
+            val dao = db.bookDao
+            val book = dao.getBook(bookUrl) ?: return@runInTransactionSuspending false
+            if (book.isNotShelf || !cloud.belongsTo(book)) return@runInTransactionSuspending false
+            val time = BookProgress(book).timeAfterKeepingLocal(cloud, systemCurrentTimeMillis())
+            dao.updateProgress(bookUrl, book.durChapterIndex, book.durChapterPos, time, book.durChapterTitle)
+            true
+        }
+        if (kept) uploadSaved(bookUrl, force = true)
+    }
 
     /**
      * owner 外入口 (RSS 等) 的进度写; 四模式普通保存必须走 [save] 的票据。
@@ -223,8 +246,10 @@ object ChapterProgressStore {
         chapterUrl: String,
         stillCurrent: (() -> Boolean)? = null,
         writeTicket: ChapterProgressSnapshotTicket? = null,
-    ) {
-        if (chapterUrl.isEmpty()) return
+        acceptedCloudTime: Long? = null,
+        keptAgainst: BookProgress? = null,
+    ): Boolean {
+        if (chapterUrl.isEmpty()) return false
         val appDb = AppDbProviders.get()
         var committedIndex: Int? = null
         var committedTitle: String? = null
@@ -258,7 +283,20 @@ object ChapterProgressStore {
                         ContentProcessorProviders.get().getTitleReplaceRules(book),
                         book.getUseReplaceRule(),
                     )
-                    val durChapterTime = systemCurrentTimeMillis()
+                    val previous = appDb.bookDao.getBook(book.bookUrl)?.let(::BookProgress)
+                        ?: return@block
+                    val active = BookProgress(book)
+                    // 批量下载或 iCloud 已在库里写入较新位置时，未移动的阅读页不能回写旧位置。
+                    val target = active.copy(durChapterIndex = currentChapter.index, durChapterPos = durChapterPos)
+                    if (keptAgainst == null && acceptedCloudTime == null &&
+                        previous.isNewerReadingProgressThan(active) && active.sameReadingPosition(target)
+                    ) return@block
+                    val now = systemCurrentTimeMillis()
+                    val durChapterTime = when {
+                        keptAgainst != null -> previous.timeAfterKeepingLocal(keptAgainst, now)
+                        acceptedCloudTime != null && acceptedCloudTime >= previous.durChapterTime -> acceptedCloudTime
+                        else -> previous.timeAfterMove(currentChapter.index, durChapterPos, now)
+                    }
                     val updated = appDb.bookDao.updateProgressByChapterUrl(
                         bookUrl = book.bookUrl,
                         chapterUrl = chapterUrl,
@@ -280,15 +318,16 @@ object ChapterProgressStore {
             write()
         }
         if (committedIndex != null) ReadTimeRecorder.flushAll()
+        return committedIndex != null
     }
 
     /**
      * 上传已落库的进度行: 通知书架重查后读 DB 最新行上传, 不再重写进度列。
      * 供交接保存完成后的云端收尾使用 (失败只记日志)。
      */
-    suspend fun uploadSaved(bookUrl: String) {
+    suspend fun uploadSaved(bookUrl: String, force: Boolean = false) {
         postEvent(EventBus.UP_BOOKSHELF, bookUrl)
-        uploadAwait(bookUrl, checkCloud = true)
+        uploadAwait(bookUrl, checkCloud = !force)
     }
 
     /**
@@ -297,7 +336,7 @@ object ChapterProgressStore {
      * 跨网络期间新进度/目录可能已写库, 回写只 PATCH syncTime 单列, 不用上传前读到的
      * 整行覆盖。失败只记日志: 上传是尽力而为, 不该把宿主协程 (音频侧 = Service 生命周期) 拖死。
      */
-    suspend fun uploadAwait(bookUrl: String, checkCloud: Boolean = false) = uploadMutex.withLock {
+    private suspend fun uploadAwait(bookUrl: String, checkCloud: Boolean) = uploadMutex.withLock {
         runCatching {
             val bookDao = AppDbProviders.get().bookDao
             val fresh = bookDao.getBook(bookUrl) ?: return@withLock
@@ -315,24 +354,18 @@ object ChapterProgressStore {
         Unit
     }
 
-    /**
-     * 三路云端进度比对 (原版 `BaseReadViewModel.syncProgress`)。
-     *
-     * @param onNewProgress 云端较新时回调 (通常弹确认框); 不给则不弹, 仅「本地较新→上传」生效
-     */
-    fun pullCloud(
-        scope: CoroutineScope,
-        book: Book,
-        enabled: Boolean,
-        onNewProgress: ((BookProgress) -> Unit)? = null,
-    ) {
-        if (!enabled) return
-        if (book.isNotShelf) return
-        scope.launch {
-            AppWebDavShared.syncProgress(
-                book = book,
-                manual = false,
-                onNewProgress = onNewProgress,
+    /** 批量同步与 iCloud 推送共用：在写事务内比较最新行，避免覆盖并发保存。 */
+    suspend fun applyCloudToShelf(bookUrl: String, cloud: BookProgress) {
+        val db = AppDbProviders.get()
+        db.runInTransactionSuspending {
+            val dao = db.bookDao
+            val book = dao.getBook(bookUrl) ?: return@runInTransactionSuspending
+            if (book.isNotShelf || !cloud.belongsTo(book) ||
+                !cloud.isNewerReadingProgressThan(BookProgress(book))
+            ) return@runInTransactionSuspending
+            dao.updateProgress(
+                bookUrl, cloud.durChapterIndex, cloud.durChapterPos,
+                cloud.durChapterTime, cloud.durChapterTitle,
             )
         }
     }

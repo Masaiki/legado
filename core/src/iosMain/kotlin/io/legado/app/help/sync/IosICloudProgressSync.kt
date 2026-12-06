@@ -5,6 +5,7 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookProgress
 import io.legado.app.help.config.AppConfigProviders
+import io.legado.app.model.chapter.ChapterProgressStore
 import io.legado.app.utils.GSON
 import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.fromJsonObject
@@ -31,10 +32,7 @@ import platform.Foundation.NSUbiquitousKeyValueStoreDidChangeExternallyNotificat
  *   durChapterTime/durChapterTitle), JSON 也是同一份, 两条通道可互导。
  * - key 用 `bp.` + md5(`${name}_${author}`) 前 16 位: 对应 WebDav 的
  *   `${name}_${author}.json` 文件名 (KV key 限 ASCII 且不宜过长, 故取哈希)。
- * - 冲突策略对齐 WebDav [io.legado.app.help.AppWebDavShared.downloadAllBookProgress]:
- *   云端进度更靠后 (章节序号大, 或同章位置更靠后) 才覆盖本地。WebDav 靠文件
- *   lastModify 与 `book.syncTime` 做前置过滤, KV 没有 per-key 修改时间, 改用
- *   `durChapterTime` 比较, 语义等价 (都是"云端比本地新才覆盖")。
+ * - 冲突策略对齐 WebDav：时间严格更新且位置不同才覆盖，负数章末标记不影响位置比较。
  *
  * 启用前置条件见 [IosICloud] 的四步清单; 未启用时所有入口直接 return。
  */
@@ -65,12 +63,15 @@ object IosICloudProgressSync {
     fun uploadBookProgress(progress: BookProgress) {
         if (!syncEnabled) return
         runCatching {
+            val key = progressKey(progress.name, progress.author)
+            val existing = store.stringForKey(key)?.let { GSON.fromJsonObject<BookProgress>(it).getOrThrow() }
+            if (existing != null && !progress.isNewerReadingProgressThan(existing)) return
             val json = GSON.toJson(progress)
             if (json.encodeToByteArray().size > MAX_VALUE_BYTES) {
                 AppLog.put("iCloud 进度过大已跳过: ${progress.name}")
                 return
             }
-            store.setObject(json, forKey = progressKey(progress.name, progress.author))
+            store.setObject(json, forKey = key)
             store.synchronize()
         }.onFailure {
             AppLog.put("iCloud 上传进度失败\n${it.message}", it)
@@ -136,26 +137,8 @@ object IosICloudProgressSync {
         }
     }
 
-    /**
-     * 云端进度写回单本书。
-     *
-     * 从 DB 重查最新行再写, 避免拿入队时的旧快照整行覆盖用户并发修改
-     * (与 AppWebDavShared 的比较条件一致: 章节更靠后才覆盖)。
-     */
     private suspend fun applyRemoteProgress(bookUrl: String, progress: BookProgress?) {
-        progress ?: return
-        val dao = AppDbProviders.get().bookDao
-        val book = dao.getBook(bookUrl) ?: return
-        if (progress.durChapterTime <= book.durChapterTime) return
-        val ahead = progress.durChapterIndex > book.durChapterIndex ||
-            (progress.durChapterIndex == book.durChapterIndex &&
-                progress.durChapterPos > book.durChapterPos)
-        if (!ahead) return
-        book.durChapterIndex = progress.durChapterIndex
-        book.durChapterPos = progress.durChapterPos
-        book.durChapterTitle = progress.durChapterTitle
-        book.durChapterTime = progress.durChapterTime
-        dao.update(book)
+        progress?.let { ChapterProgressStore.applyCloudToShelf(bookUrl, it) }
     }
 
     private fun progressKey(name: String, author: String): String {

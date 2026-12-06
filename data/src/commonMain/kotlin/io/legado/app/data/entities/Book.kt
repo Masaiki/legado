@@ -14,6 +14,7 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.help.book.BookHelpChapterLocator
 import io.legado.app.help.book.ContentProcessorProviders
 import io.legado.app.help.book.addType
+import io.legado.app.help.book.adoptCloudProgressForNewBook
 import io.legado.app.help.book.copyProgressFrom
 import io.legado.app.help.book.getFolderNameNoCache
 import io.legado.app.help.book.isEpub
@@ -113,9 +114,9 @@ data class Book(
     // 当前阅读的进度(首行字符的索引位置)
     @ColumnInfo(defaultValue = "0")
     var durChapterPos: Int = 0,
-    // 最近一次阅读书籍的时间(打开正文的时间)
+    // 阅读位置最后一次实际变化的时间
     @ColumnInfo(defaultValue = "0")
-    var durChapterTime: Long = systemCurrentTimeMillis(),
+    var durChapterTime: Long = 0L,
     //字数
     override var wordCount: String? = null,
     // 刷新书架时更新书籍信息
@@ -226,13 +227,13 @@ data class Book(
     }
 
     fun save() {
-        removeType(BookType.notShelf)
         runBlocking {
-            if (AppDbProviders.get().bookDao.has(bookUrl)) {
-                AppDbProviders.get().bookDao.update(this@Book)
-            } else {
-                AppDbProviders.get().bookDao.insert(this@Book)
-            }
+            val bookDao = AppDbProviders.get().bookDao
+            val exists = bookDao.has(bookUrl)
+            if (isNotShelf || !exists) adoptCloudProgressForNewBook()
+            removeType(BookType.notShelf)
+            if (exists) bookDao.update(this@Book)
+            else bookDao.insert(this@Book)
         }
     }
 
@@ -261,15 +262,14 @@ data class Book(
      */
     fun saveRead() {
         lastCheckCount = 0
-        durChapterTime = systemCurrentTimeMillis()
         runBlocking {
-            AppDbProviders.get().bookDao.updateProgress(
-                bookUrl,
-                durChapterIndex,
-                durChapterPos,
-                durChapterTime,
-                durChapterTitle
-            )
+            val db = AppDbProviders.get()
+            db.runInTransactionSuspending {
+                val previous = db.bookDao.getBook(bookUrl) ?: return@runInTransactionSuspending
+                durChapterTime = BookProgress(previous)
+                    .timeAfterMove(durChapterIndex, durChapterPos, systemCurrentTimeMillis())
+                db.bookDao.updateProgress(bookUrl, durChapterIndex, durChapterPos, durChapterTime, durChapterTitle)
+            }
         }
         ReadTimeRecorder.flushAll()
     }

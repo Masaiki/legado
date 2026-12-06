@@ -1,5 +1,6 @@
 package io.legado.app.ui.book.manga
 
+import io.legado.app.data.entities.BookProgress
 import io.legado.app.ui.book.manga.entities.BaseMangaPage
 import io.legado.app.ui.book.manga.entities.MangaPage
 import io.legado.app.ui.book.manga.entities.ReaderLoading
@@ -78,6 +79,23 @@ class MangaJumpIndexTest {
         val list = items(imageCount = 3)
         assertEquals(4, jumpAt(-2, list))
         assertEquals(4, jumpAt(-99, list))
+    }
+
+    @Test
+    fun `接受云端章末进度后按本机图片数量定位末图`() {
+        val cloud = BookProgress("书", "作者", 1, -2, 100, null)
+        assertEquals(6, jumpAt(cloud.chapterPositionForReading(), items(imageCount = 5)))
+    }
+
+    @Test
+    fun `书架直开按本机图数落末图且保存原章末编码`() {
+        val saved = BookProgress("书", "作者", 1, -4, 100, null)
+        val position = saved.chapterPositionForReading()
+        val lastImage = 9
+        assertEquals(11, jumpAt(position, items(imageCount = 10)))
+        val storedPos = saved.chapterPositionForSaving(1, lastImage, lastImage)
+        assertEquals(-4, storedPos)
+        assertEquals(100L, saved.timeAfterMove(1, storedPos, 200))
     }
 
     /** hideMangaTitle：章内无标题条，首图就是章首。 */

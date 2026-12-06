@@ -71,7 +71,6 @@ import io.legado.app.ui.root.toReadRoute
 import io.legado.app.ui.widget.dialog.WaitDialog
 import io.legado.app.ui.widget.dialog.WaitDialogHandle
 import io.legado.app.utils.FlowBus
-import io.legado.app.utils.systemCurrentTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.filter
@@ -376,13 +375,13 @@ fun BookInfoRoute(
             )
         }
 
-        // 置顶: 更新 order + durChapterTime
+        // 置顶只调整书架顺序。
         override fun onTopBook() {
             val b = state.book ?: book
             scope.launch(IoDispatcher) {
-                b.order = AppDbProviders.get().bookDao.minOrder() - 1
-                b.durChapterTime = systemCurrentTimeMillis()
-                AppDbProviders.get().bookDao.update(b)
+                val bookDao = AppDbProviders.get().bookDao
+                b.order = bookDao.minOrder() - 1
+                bookDao.upOrder(b.bookUrl, b.order)
             }
         }
 
@@ -689,12 +688,7 @@ fun BookInfoRoute(
                             val payload = result.payload as? RouteResultPayload.Toc
                             val b = screenModel.state.value.book ?: book
                             if (payload != null) {
-                                // 对照原版 tocActivityResult: 先把 book.durChapterIndex/durChapterPos
-                                // 改为选中章节, 再打开阅读。章节点击的进度写入归目标 owner
-                                // (实际章判定后提交), 详情不再提前 PATCH —— 同章去重时不得把
-                                // 章内位置预写成 0; 书签/RSS 保持既有即时 PATCH
-                                b.durChapterIndex = payload.chapterIndex
-                                b.durChapterPos = payload.chapterPos
+                                // 选中位置只随路由传给阅读器，由接纳目标内容的 owner 落库。
                                 val chapterHandoff =
                                     payload.selectionKind == TocSelectionKind.Chapter && !b.isRss
                                 val target = b.toRouteRef().toReadRoute(
@@ -717,15 +711,6 @@ fun BookInfoRoute(
                                 // (Room 整行写几十毫秒) 会让返回动画先播一截再改判前进, 出栈页
                                 // 换动画角色必然跳一帧
                                 navigator.push(target, RouteResults.READER)
-                                // 章节交接的进度写入归目标 owner (实际章判定后提交所选章), 详情不再提前
-                                // PATCH —— 同章去重时不得把章内位置预写成 0; 书签/RSS 保持既有即时 PATCH
-                                if (!chapterHandoff) {
-                                    scope.launch(IoDispatcher) {
-                                        AppDbProviders.get().bookDao.upDurChapter(
-                                            b.bookUrl, b.durChapterIndex, b.durChapterPos
-                                        )
-                                    }
-                                }
                             }
                             // 原版此处还有 `if (!inBookshelf) viewModel.delBook()` 回收临时书,
                             // 本分支不需要: 未入架的书从不落库 (详情页 saveBook/章节 insert 均有

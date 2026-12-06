@@ -5,6 +5,7 @@ import io.legado.app.constant.BookType
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.exception.NoStackTraceException
+import io.legado.app.help.book.adoptCloudProgressForNewBook
 import io.legado.app.help.book.removeType
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.Coroutine
@@ -105,6 +106,7 @@ class BookshelfAddViewModelShared(private val scope: CoroutineScope) {
                                         BookshelfManagePlatformProviders.get()
                                             .migrateBook(dbBook, book, toc)
                                     } else {
+                                        book.adoptCloudProgressForNewBook()
                                         book.order = appDb.bookDao.minOrder() - 1
                                     }
                                     appDb.bookDao.insert(book)
@@ -245,6 +247,9 @@ class BookshelfAddViewModelShared(private val scope: CoroutineScope) {
     private suspend fun saveBook(book: Book) {
         book.removeType(BookType.notShelf)
         if (appDb.bookDao.has(book.bookUrl)) appDb.bookDao.update(book)
-        else appDb.bookDao.insert(book)
+        else {
+            book.adoptCloudProgressForNewBook()
+            appDb.bookDao.insert(book)
+        }
     }
 }

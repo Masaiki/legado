@@ -11,6 +11,7 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.BaseBook
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.data.entities.BookProgress
 import io.legado.app.exception.LocalBookSourceFileDeleteException
 import io.legado.app.help.RuleBigDataProviders
 import io.legado.app.help.AppWebDavShared
@@ -26,6 +27,7 @@ import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.encodeStringMap
 import io.legado.app.utils.normalizeFileName
 import io.legado.app.utils.postEvent
+import io.legado.app.utils.systemCurrentTimeMillis
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -278,10 +280,9 @@ suspend fun Book.toggleBookshelfCore(
         if (order == 0) order = appDb.bookDao.minOrder() - 1
         // 仅当 (name, author) 命中不同 bookUrl 时合并其进度, 避免同一资源自我复制
         appDb.bookDao.getBook(name, author)?.takeIf { it.bookUrl != bookUrl }?.let {
-            durChapterIndex = it.durChapterIndex
-            durChapterPos = it.durChapterPos
-            durChapterTitle = it.durChapterTitle
+            copyProgressFrom(it)
         }
+        adoptCloudProgressForNewBook()
         removeType(BookType.notShelf)
         if (appDb.bookDao.has(bookUrl)) appDb.bookDao.update(this)
         else appDb.bookDao.insert(this)
@@ -291,6 +292,31 @@ suspend fun Book.toggleBookshelfCore(
         }
         true
     }
+}
+
+/** 临时书尚无库行时，入架前先保留阅读器已经显示的真实位置。 */
+fun Book.recordPositionBeforeShelving(index: Int, pos: Int, title: String?) {
+    val previous = BookProgress(this)
+    val now = systemCurrentTimeMillis()
+    val time = previous.timeAfterMove(index, pos, now)
+    if (time == previous.durChapterTime) return
+    durChapterIndex = index
+    durChapterPos = pos
+    durChapterTitle = title
+    durChapterTime = time
+}
+
+/** 入架前接回同名同作者的阅读位置，包含旧版创建但尚未阅读的 0/0 记录。 */
+suspend fun Book.adoptCloudProgressForNewBook() {
+    if (durChapterIndex != 0 || durChapterPos != 0 ||
+        (durChapterTime != 0L && durChapterTitle != null) ||
+        !AppWebDavShared.isOk || !AppConfigProviders.get().syncBookProgress
+    ) return
+    val cloud = AppWebDavShared.getBookProgress(this)?.takeIf { it.belongsTo(this) } ?: return
+    durChapterIndex = cloud.durChapterIndex
+    durChapterPos = cloud.durChapterPos
+    durChapterTitle = cloud.durChapterTitle
+    durChapterTime = cloud.durChapterTime
 }
 
 /**
