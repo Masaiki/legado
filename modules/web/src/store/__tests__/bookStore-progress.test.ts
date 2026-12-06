@@ -601,4 +601,62 @@ describe('bookStore 进度保存与 beacon', () => {
     expect(spy2.mock.calls[1][0]).toMatchObject({ durChapterIndex: 1, durChapterPos: 90, baseDurChapterTime: 100 })
     expect(store2.progressConflict).toEqual(conflictRemote)
   })
+
+  it('阻断 2: force 重试沿用确认时的 confirmedAgainst，回执丢失后遇他端新进度触发冲突，云写失败正常重试补传', async () => {
+    // 1. 回执丢失后另一设备推进到 remote2，重发仍携带原始 confirmedAgainst=200 且收到服务端 conflict 时重弹冲突框
+    const store = setup()
+    let remote: BookProgress = {
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 50, durChapterTime: 200,
+    }
+    const advancedRemote: BookProgress = {
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 60, durChapterTime: 300,
+    }
+    const spy = vi.spyOn(API, 'saveBookProgress')
+      .mockImplementationOnce(async body => {
+        remote = body
+        throw new Error('reply lost after local and cloud commit')
+      })
+      .mockResolvedValueOnce({
+        data: { isSuccess: true, errorMsg: '', data: { status: 'conflict', progress: advancedRemote, cloud: 'skipped' } },
+      } as never)
+
+    await store.keepProgressConflict(remote)
+    expect(spy.mock.calls[0][0]).toMatchObject({
+      durChapterIndex: 0, durChapterPos: 0, writeMode: 'force', confirmedAgainst: 200,
+    })
+
+    store.setReadingBook({ ...store.readingBook, chapterIndex: 1, chapterPos: 60 }, advancedRemote.durChapterTime)
+    await store.saveBookProgress()
+    expect(spy).toHaveBeenCalledTimes(2)
+    expect(spy.mock.calls[1][0]).toMatchObject({
+      durChapterIndex: 0,
+      durChapterPos: 0,
+      writeMode: 'force',
+      bookUrl: 'u',
+      confirmedAgainst: 200,
+    })
+    expect(spy.mock.calls[1][0].durChapterTime).toBe(spy.mock.calls[0][0].durChapterTime)
+    expect(store.progressConflict).toEqual(advancedRemote)
+
+    // 2. 真实云写入失败（cloud='failed'）时，下次重试仍沿用 confirmedAgainst=200 并补传成功
+    const store2 = setup()
+    const conflict2: BookProgress = {
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 50, durChapterTime: 200,
+    }
+    const spy2 = vi.spyOn(API, 'saveBookProgress')
+      .mockImplementationOnce(async body => ({
+        data: { isSuccess: true, errorMsg: '', data: { status: 'saved', progress: body, cloud: 'failed' } },
+      }) as never)
+      .mockImplementationOnce(async body => okResponse(body as BookProgress) as never)
+
+    await store2.keepProgressConflict(conflict2)
+    await store2.saveBookProgress()
+    expect(spy2).toHaveBeenCalledTimes(2)
+    expect(spy2.mock.calls[1][0]).toMatchObject({
+      writeMode: 'force',
+      confirmedAgainst: 200,
+      durChapterIndex: 0,
+      durChapterPos: 0,
+    })
+  })
 })

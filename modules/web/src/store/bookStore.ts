@@ -33,6 +33,7 @@ type ProgressOwner = 'scroll' | 'readAloud'
 type PendingProgress = {
   bookUrl: string
   snapshot: BookProgress
+  confirmedAgainst?: number
 }
 
 type ProgressSession = {
@@ -466,6 +467,7 @@ export const useBookStore = defineStore('book', {
       session.pendingAuto = undefined
       session.pendingForce = {
         bookUrl,
+        confirmedAgainst: conflictProgress.durChapterTime,
         snapshot: {
           name,
           author,
@@ -615,6 +617,9 @@ export const useBookStore = defineStore('book', {
               bookUrl: entry.bookUrl,
               baseDurChapterTime: base,
               writeMode: mode,
+              ...(isForce && entry.confirmedAgainst !== undefined
+                ? { confirmedAgainst: entry.confirmedAgainst }
+                : {}),
             }, document.visibilityState === 'hidden')
             if (session.token !== requestToken) return
             if (!data.isSuccess) throw new Error(data.errorMsg)
@@ -627,8 +632,8 @@ export const useBookStore = defineStore('book', {
               }
               if (isForce) session.pendingForce = undefined
               else session.pendingAuto = undefined
-              // R2-04: 统一 GET 与 POST 的不可解冲突抑制，保留写入保护（不推进 base、不重弹同一提示）
-              if (newer && isConflictSuppressed(session, newer)) {
+              // R2-04: 统一 GET 与 POST 的不可解冲突抑制，保留写入保护；force 触发的新冲突不得被 session.base 压掉
+              if (newer && (isForce ? newer.durChapterTime <= (session.ignoredUnresolvableTime ?? 0) : isConflictSuppressed(session, newer))) {
                 return
               }
               session.conflict = newer
@@ -642,9 +647,13 @@ export const useBookStore = defineStore('book', {
             }
             this.updateShelfProgress(saved, bookUrl)
             if (cloudStatus === 'failed') {
-              // R2-05: 仅云读/上传失败时保留当前快照重试；正常的 skipped（云已一致/无需上传）直接完成
+              // R2-05: 仅云读/上传失败时保留当前快照重试，并沿用最初的 confirmedAgainst；正常的 skipped 直接完成
               if (isForce && session.pendingForce === entry) {
-                session.pendingForce = { bookUrl: entry.bookUrl, snapshot: saved }
+                session.pendingForce = {
+                  bookUrl: entry.bookUrl,
+                  snapshot: saved,
+                  confirmedAgainst: entry.confirmedAgainst,
+                }
                 if (document.visibilityState !== 'hidden') {
                   toast.warning('本地进度已保存，云端同步失败，将在下次操作时重试')
                 }
@@ -686,6 +695,9 @@ export const useBookStore = defineStore('book', {
         bookUrl: entry.bookUrl,
         baseDurChapterTime: session.base,
         writeMode: mode,
+        ...(mode === 'force' && entry.confirmedAgainst !== undefined
+          ? { confirmedAgainst: entry.confirmedAgainst }
+          : {}),
       })) {
         session.beaconTime = snapshot.durChapterTime
         session.beacons = [...(session.beacons ?? []), snapshot].slice(-MAX_TRACKED_BEACONS)

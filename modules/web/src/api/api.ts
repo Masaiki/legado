@@ -50,6 +50,7 @@ export type GuardedBookProgress = BookProgress & {
   bookUrl?: string
   baseDurChapterTime: number
   writeMode: 'auto' | 'force'
+  confirmedAgainst?: number
 }
 
 export type SaveBookProgressResult = {

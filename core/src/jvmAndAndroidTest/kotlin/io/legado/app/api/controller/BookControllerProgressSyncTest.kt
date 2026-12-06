@@ -1074,14 +1074,79 @@ class BookControllerProgressSyncTest {
             @Suppress("UNCHECKED_CAST")
             val returned = (bookRes.data as List<Book>).single()
             assertEquals(1, fakePort.bookFetchCalls)
-            assertEquals(3, returned.durChapterIndex)
-            assertEquals(77, returned.durChapterPos)
+        assertEquals(3, returned.durChapterIndex)
+        assertEquals(77, returned.durChapterPos)
         }
     }
 
-    private suspend fun saveGuarded(progress: BookProgress, base: Long, mode: String = "auto"): Map<*, *> {
+    @Test
+    fun rereviewProbeForceReplayOverwritesProgressAfterAnotherDeviceMoves() = runBlocking {
+        withTimeout(5_000) {
+            val book = shelfBook("https://src.example/final-force", 0, 10, 100, "第一章")
+            db.bookDao.insert(book)
+            val selectedConflict = BookProgress(book).copy(durChapterIndex = 1, durChapterPos = 50, durChapterTime = 200)
+            fakePort.remoteByBookUrl[book.bookUrl] = selectedConflict
+            val force = BookProgress(book).copy(durChapterTime = 210)
+            val first = saveGuarded(force, 200, mode = "force", confirmedAgainst = 200L)
+            assertEquals("uploaded", first["cloud"])
+            assertEquals(210L, db.bookDao.getBook(book.bookUrl)!!.durChapterTime)
+
+            // 1. 回执丢失后，若无其他设备继续推进：再次重放同一 force（confirmedAgainst=200）必须幂等返回 skipped 且不加时间不重复上传
+            fakePort.remoteByBookUrl[book.bookUrl] = force
+            val idempotentReplay = saveGuarded(force, 210, mode = "force", confirmedAgainst = 200L)
+            assertEquals("saved", idempotentReplay["status"])
+            assertEquals("skipped", idempotentReplay["cloud"])
+            assertEquals(210L, db.bookDao.getBook(book.bookUrl)!!.durChapterTime)
+            assertEquals(1, fakePort.uploads.size)
+
+            // 2. 若另一设备在确认之后（> confirmedAgainst=200）又推进了进度：重放同一 force 不得覆盖对方新进度，返回 conflict 提示重选
+            val newer = selectedConflict.copy(durChapterPos = 60, durChapterTime = 300)
+            fakePort.remoteByBookUrl[book.bookUrl] = newer
+            val blockedReplay = saveGuarded(force, 300, mode = "force", confirmedAgainst = 200L)
+            assertEquals("conflict", blockedReplay["status"])
+            assertEquals(newer, blockedReplay["progress"])
+            val persisted = db.bookDao.getBook(book.bookUrl)!!
+            assertEquals(210L, persisted.durChapterTime)
+            assertEquals(listOf(force), fakePort.uploads)
+        }
+    }
+
+    @Test
+    fun `blocker 2 genuine cloud upload failure retries and writes force within confirmedAgainst`() = runBlocking {
+        withTimeout(5_000) {
+            val book = shelfBook("https://src.example/final-force-retry", 0, 10, 100, "第一章")
+            db.bookDao.insert(book)
+            val selectedConflict = BookProgress(book).copy(durChapterIndex = 1, durChapterPos = 50, durChapterTime = 200)
+            fakePort.remoteByBookUrl[book.bookUrl] = selectedConflict
+            val force = BookProgress(book).copy(durChapterTime = 210)
+
+            // 首次真实云上传失败：本地落盘 210，返回 cloud=failed；云端仍停留在 confirmedAgainst=200
+            fakePort.throwOnUpload = true
+            val first = saveGuarded(force, 200, mode = "force", confirmedAgainst = 200L)
+            assertEquals("saved", first["status"])
+            assertEquals("failed", first["cloud"])
+            assertEquals(210L, db.bookDao.getBook(book.bookUrl)!!.durChapterTime)
+            assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+
+            // 云端恢复后带着原 confirmedAgainst=200 正常重试，必须补传成功且本地时间不变
+            fakePort.throwOnUpload = false
+            val retry = saveGuarded(force, 210, mode = "force", confirmedAgainst = 200L)
+            assertEquals("saved", retry["status"])
+            assertEquals("uploaded", retry["cloud"])
+            assertEquals(210L, db.bookDao.getBook(book.bookUrl)!!.durChapterTime)
+            assertEquals(listOf(force), fakePort.uploads)
+        }
+    }
+
+    private suspend fun saveGuarded(
+        progress: BookProgress,
+        base: Long,
+        mode: String = "auto",
+        confirmedAgainst: Long? = null,
+    ): Map<*, *> {
+        val extra = if (confirmedAgainst != null) ""","confirmedAgainst":$confirmedAgainst""" else ""
         val body = GSON.toJson(progress).dropLast(1) +
-            ""","baseDurChapterTime":$base,"writeMode":"$mode"}"""
+            ""","baseDurChapterTime":$base,"writeMode":"$mode"$extra}"""
         val response = BookController.saveBookProgress(body)
         assertTrue(response.toJsonString(), response.isSuccess)
         return response.data as Map<*, *>
@@ -1126,6 +1191,7 @@ class BookControllerProgressSyncTest {
         var shelfSyncCalls: Int = 0
         var bookFetchCalls: Int = 0
         var throwOnBookFetch: Boolean = false
+        var throwOnUpload: Boolean = false
         var beforeFetch: suspend () -> Unit = {}
         val uploads = mutableListOf<BookProgress>()
         var shelfUpdate: BookProgress? = null
@@ -1158,6 +1224,7 @@ class BookControllerProgressSyncTest {
         }
 
         override suspend fun uploadBookProgress(progress: BookProgress): Boolean {
+            if (throwOnUpload) return false
             uploads.add(progress)
             return true
         }

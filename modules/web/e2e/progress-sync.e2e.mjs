@@ -338,7 +338,13 @@ function createStatefulMockServer() {
       const samePos =
         book.durChapterIndex === payload.durChapterIndex &&
         Math.abs(book.durChapterPos) === Math.abs(payload.durChapterPos)
-      if (payload.writeMode !== 'force' && book.durChapterTime > payload.baseDurChapterTime && !samePos) {
+      const autoConflict = payload.writeMode !== 'force' && book.durChapterTime > payload.baseDurChapterTime && !samePos
+      const staleForceConflict =
+        payload.writeMode === 'force' &&
+        payload.confirmedAgainst !== undefined &&
+        book.durChapterTime > payload.confirmedAgainst &&
+        !samePos
+      if (autoConflict || staleForceConflict) {
         sendJson({
           isSuccess: true,
           errorMsg: '',
@@ -625,6 +631,7 @@ async function main() {
     assert.ok(afterStayRequests.some((r) => r.writeMode === 'force'), 'Retry after failed 留在这里 must preserve writeMode=force')
     const forcedReq = afterStayRequests.find((r) => r.writeMode === 'force')
     assert.equal(forcedReq.durChapterIndex, 0, '留在这里 must keep original chapter 0')
+    assert.equal(forcedReq.confirmedAgainst, remoteTime, 'Force write must carry confirmedAgainst from conflict prompt')
     assert.ok(forcedReq.durChapterTime > remoteTime, 'Force write must use newer time than remote')
 
     // Continue reading -> navigate to next chapter -> must continue saving normally!

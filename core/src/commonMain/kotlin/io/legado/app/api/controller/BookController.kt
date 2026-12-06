@@ -1079,12 +1079,19 @@ object BookController {
         val baseField = fields?.get("baseDurChapterTime")
         val base = (baseField as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
         val force = (fields?.get("writeMode") as? JsonPrimitive)?.content == "force"
+        val confirmedAgainstField = fields?.get("confirmedAgainst")
+        val confirmedAgainst = (confirmedAgainstField as? JsonPrimitive)
+            ?.takeUnless { it.isString }
+            ?.longOrNull
         val requestedBookUrl = (fields?.get("bookUrl") as? JsonPrimitive)
             ?.takeIf { it.isString }
             ?.content
             ?.takeIf { it.isNotBlank() }
         if (baseField != null && (base == null || base < 0)) {
             return response.setErrorMsg("baseDurChapterTime 格式不对")
+        }
+        if (confirmedAgainstField != null && (confirmedAgainst == null || confirmedAgainst < 0)) {
+            return response.setErrorMsg("confirmedAgainst 格式不对")
         }
         return withProgressLock(progress.name, progress.author) {
             val dao = AppDbProviders.get().bookDao
@@ -1130,6 +1137,20 @@ object BookController {
                         mapOf(
                             "status" to "conflict",
                             "progress" to conflicts.maxBy { it.durChapterTime },
+                            "cloud" to cloudReadStatus,
+                        )
+                    )
+                }
+            } else if (confirmedAgainst != null) {
+                // 阻断 2：若点击「留在这里」之后本地或云端又推进了不同位置（> confirmedAgainst），不能再重放旧 force 覆盖新进度
+                val newerAfterConfirm = observed.filter {
+                    it.durChapterTime > confirmedAgainst && !isSameReadingPosition(it, progress)
+                }
+                if (newerAfterConfirm.isNotEmpty()) {
+                    return@withProgressLock response.setData(
+                        mapOf(
+                            "status" to "conflict",
+                            "progress" to newerAfterConfirm.maxBy { it.durChapterTime },
                             "cloud" to cloudReadStatus,
                         )
                     )
@@ -1183,9 +1204,8 @@ object BookController {
                 durChapterTime = effectiveProgress.durChapterTime,
                 durChapterTitle = effectiveProgress.durChapterTitle,
             )
-            val shouldUploadToCloud = force ||
-                cloud == null ||
-                (effectiveProgress.durChapterTime > cloud.durChapterTime && !isSameReadingPosition(cloud, effectiveProgress))
+            val shouldUploadToCloud = cloud == null ||
+                ((force || effectiveProgress.durChapterTime > cloud.durChapterTime) && !isSameReadingPosition(cloud, effectiveProgress))
             val uploadStatus = when {
                 !enabled -> "disabled"
                 remote?.isFailure == true -> "failed"
