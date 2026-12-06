@@ -659,4 +659,45 @@ describe('bookStore 进度保存与 beacon', () => {
       durChapterPos: 0,
     })
   })
+
+  it('第四轮阻断: 详情目录未就绪时临时下标 0 不得误清第 0 章待发移动；拿到真实服务端序号后再判定', async () => {
+    const store = useBookStore()
+    store.catalog = [
+      { index: 0, title: '第一章' },
+      { index: 1, title: '第二章' },
+      { index: 2, title: '第三章' },
+    ] as BookChapter[]
+    // 会话起始已在服务端第 1 章（第二章，t=100），用户翻回第 0 章（第一章，pos=0）但保存失败
+    store.setReadingBook({ bookUrl: 'u-slow', name: 'N', author: 'A', chapterIndex: 1, chapterPos: 0 } as never, 100)
+    const conflictRemote: BookProgress = {
+      name: 'N', author: 'A', durChapterIndex: 2, durChapterPos: 0, durChapterTime: 250, durChapterTitle: '第三章',
+    }
+    const saveSpy = vi.spyOn(API, 'saveBookProgress')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({
+        data: { isSuccess: true, errorMsg: '', data: { status: 'conflict', progress: conflictRemote, cloud: 'skipped' } },
+      } as never)
+
+    store.recordReadingProgress(0, 0)
+    await store.saveBookProgress()
+    expect(saveSpy).toHaveBeenCalledTimes(1)
+
+    // 1. 详情页目录尚未返回时，bookInfo 用临时下标 0 和更新的远端基准 250 首次调用 setReadingBook（未传 confirmedServerPos）
+    //    绝不能把临时下标 0 误判成与第 0 章待发移动相同而清空 pendingAuto / 推进 base
+    store.setReadingBook({ bookUrl: 'u-slow', name: 'N', author: 'A', chapterIndex: 0, chapterPos: 0 } as never, 250)
+    expect(store.pendingAutoCursor()).toEqual({ index: 0, pos: 0 })
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])].base).toBe(100)
+
+    // 2. 正文页拉完目录与书架行（服务端真实 durChapterIndex=2）后再次登记：2 != 0，仍保留待发移动并用旧基准 100 触发冲突
+    store.setReadingBook(
+      { bookUrl: 'u-slow', name: 'N', author: 'A', chapterIndex: 2, chapterPos: 0 } as never,
+      250,
+      { index: 2, pos: 0 },
+    )
+    expect(store.pendingAutoCursor()).toEqual({ index: 0, pos: 0 })
+    await store.saveBookProgress()
+    expect(saveSpy).toHaveBeenCalledTimes(2)
+    expect(saveSpy.mock.calls[1][0]).toMatchObject({ durChapterIndex: 0, durChapterPos: 0, baseDurChapterTime: 100 })
+    expect(store.progressConflict).toEqual(conflictRemote)
+  })
 })

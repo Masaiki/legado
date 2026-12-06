@@ -841,6 +841,60 @@ async function main() {
     assert.equal(textShelfEntry.durChapterIndex, 1)
     await page.unroute('**/saveBookProgress')
 
+    // 6b. 第四轮阻断回归：详情目录请求在途时重开（远端已推进到第 3 章），不得拿临时下标 0 误清第 1 章待发进度，须保留第 1 章并弹第 3 章冲突
+    let failSlowTocWrites = true
+    const slowTocWrites = []
+    await page.route('**/saveBookProgress', (route) => {
+      slowTocWrites.push(route.request().postDataJSON())
+      return failSlowTocWrites ? route.abort('internetdisconnected') : route.continue()
+    })
+    await Promise.all([
+      page.waitForEvent('requestfailed', (request) => request.url().endsWith('/saveBookProgress')),
+      page.keyboard.press('ArrowLeft'),
+    ])
+    await page.waitForFunction(() => document.querySelector('.title')?.textContent?.includes('第一章 云起'))
+    let releaseSlowToc
+    const holdSlowToc = new Promise((resolve) => {
+      releaseSlowToc = resolve
+    })
+    await page.route('**/getChapterList?**', async (route) => {
+      if (route.request().frame().url().includes('/#/book-info')) await holdSlowToc
+      await route.continue()
+    })
+    await Promise.all([
+      page.waitForEvent('requestfailed', (request) => request.url().endsWith('/saveBookProgress')),
+      page.evaluate(() => history.back()),
+    ])
+    await page.waitForURL(/#\/book-info/)
+    const offlineSlowWrites = slowTocWrites.length
+    assert.ok(slowTocWrites.some((r) => r.writeMode === 'auto' && r.durChapterIndex === 0))
+
+    mock.setRemoteProgress('mock://book/text', {
+      durChapterIndex: 2,
+      durChapterPos: 0,
+      durChapterTime: Date.now() + 30000,
+      durChapterTitle: textChapters[2].title,
+    })
+    failSlowTocWrites = false
+    await page.locator('.read-btn').click()
+    await page.waitForURL(/#\/chapter/)
+    // 必须保留第 1 章待发位置并在带旧基准重试时弹出第 3 章冲突，而非直接落第 3 章吞掉待发移动
+    await page.waitForSelector('.web-confirm-overlay')
+    const slowConflictMsg = (await page.locator('.web-confirm-body').textContent()) || ''
+    assert.ok(
+      slowConflictMsg.includes('第三章 终章') && slowConflictMsg.includes('第一章 云起'),
+      `Slow TOC reopen must surface conflict between ch2 remote and ch0 pending: ${slowConflictMsg}`,
+    )
+    assert.equal(textShelfEntry.durChapterIndex, 2, 'Remote chapter 2 must NOT be overwritten')
+    assert.ok(slowTocWrites.length > offlineSlowWrites, 'Must retry pending ch0 save with old base')
+    // 点「跳过去」清理弹窗并验证位置同步到第 3 章
+    await page.locator('.web-btn--primary').click()
+    await page.waitForFunction(() => !document.querySelector('.web-confirm-overlay'))
+    await page.waitForFunction(() => document.querySelector('.title')?.textContent?.includes('第三章 终章'))
+    releaseSlowToc?.()
+    await page.unroute('**/getChapterList?**')
+    await page.unroute('**/saveBookProgress')
+
     // 7. 同名异源：BookInfo 不当作已在书架，按临时书阅读不写原书进度 (#9 + D3)
     const shelfBookBefore = { ...mock.shelf.find((b) => b.bookUrl === 'mock://book/text') }
     await page.goto(`${baseUrl}/#/search`, { waitUntil: 'networkidle' })

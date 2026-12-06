@@ -1352,10 +1352,19 @@ onMounted(async () => {
         confirmedPos = confirmedIdx === chapterIndex ? chapterPos : 0
       }
 
-      // 始终以已确认书架游标（或尚未送达服务端的同书待保存移动）建立会话
+      const confirmedServerPos = serverBook
+        ? { index: serverBook.durChapterIndex ?? 0, pos: serverBook.durChapterPos ?? 0 }
+        : shelfBook && !isSeachBook
+          ? { index: shelfBook.durChapterIndex ?? 0, pos: shelfBook.durChapterPos ?? 0 }
+          : serverIndexRaw !== null
+            ? { index: Number(serverIndexRaw), pos: chapterPos }
+            : undefined
+
+      // 始终以已确认书架游标（或尚未送达服务端的同书待保存移动）建立会话，并用真实服务端序号判定是否已确认
       store.setReadingBook(
         { ...book, chapterIndex: confirmedIdx, chapterPos: confirmedPos, type: bookType.value },
         resolvedBase,
+        confirmedServerPos,
       )
       const pendingCursor = !explicitTarget ? store.pendingAutoCursor() : undefined
       const targetIdxNum = targetChapterRaw !== null ? Number(targetChapterRaw) : chapterIndex

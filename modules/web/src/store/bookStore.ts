@@ -293,7 +293,11 @@ export const useBookStore = defineStore('book', {
     setContentLoading(loading: boolean) {
       this.contentLoading = loading
     },
-    setReadingBook(readingBook: typeof this.readingBook, baseDurChapterTime = 0) {
+    setReadingBook(
+      readingBook: typeof this.readingBook,
+      baseDurChapterTime = 0,
+      confirmedServerPos?: { index: number; pos: number },
+    ) {
       this.readingBook = readingBook
       this.progressOwner = 'scroll'
       const key = progressKey(readingBook.name, readingBook.author)
@@ -306,12 +310,14 @@ export const useBookStore = defineStore('book', {
 
         const hasPendingForce = session.pendingForce?.bookUrl === readingBook.bookUrl
         let retainedAuto = session.pendingAuto?.bookUrl === readingBook.bookUrl ? session.pendingAuto : undefined
-        if (retainedAuto && baseDurChapterTime > session.base) {
-          const mapped = this.catalog.findIndex(
-            (c, i) => (c.index ?? i) === retainedAuto!.snapshot.durChapterIndex,
-          )
-          const autoIndex = mapped >= 0 ? mapped : (session.cursor?.index ?? readingBook.chapterIndex)
-          if (samePosition(autoIndex, retainedAuto.snapshot.durChapterPos, readingBook.chapterIndex, readingBook.chapterPos)) {
+        if (retainedAuto && baseDurChapterTime > session.base && confirmedServerPos) {
+          // 只以服务端章节序号（serverChapterIndex）与章内位置判定是否已确认，不拿目录未就绪时的临时下标判等
+          if (samePosition(
+            retainedAuto.snapshot.durChapterIndex,
+            retainedAuto.snapshot.durChapterPos,
+            confirmedServerPos.index,
+            confirmedServerPos.pos,
+          )) {
             session.pendingAuto = undefined
             retainedAuto = undefined
           }
