@@ -5,6 +5,7 @@ import io.legado.app.constant.BookType
 import io.legado.app.constant.EventBus
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.Bookmark
@@ -481,6 +482,7 @@ class VideoPlayViewModelShared(
     private fun resetForNewContent(direct: VideoPlayTarget.Direct?, epoch: Int) {
         progressWriteGate.withStateBlocking {
         curBook = null
+        dismissSyncProgress()
         curBookSource = null
         directTarget = direct
         chapterList = null
@@ -579,35 +581,15 @@ class VideoPlayViewModelShared(
         // 目录已就绪: 取这一刻最新一次定位 (同书初始化期间后到的定位在这里生效)。
         // 片尾编码 -1 被 coerce 抹成 0 = 从头播 (对照原版 position 取 durChapterPos.coerceAtLeast(0))
         val latestLocate = locateProvider()
-        if (latestLocate != null) {
-            publishedResult.book.durChapterIndex = latestLocate.chapterIndex
-            publishedResult.book.durChapterPos = latestLocate.chapterPos
-            saveRead(
-                publishedResult.book,
-                latestLocate.chapterIndex,
-                latestLocate.chapterPos.toLong(),
-                resolveChapter(publishedResult.book, latestLocate.chapterIndex, publishedResult.chapterList),
-            )
-        }
         val targetIndex = (latestLocate?.chapterIndex ?: startChapterIndex ?: publishedResult.book.durChapterIndex)
             .coerceIn(0, (publishedResult.chapterList.size - 1).coerceAtLeast(0))
-        val seekMs = latestLocate?.chapterPos?.toLong()
+        val seekMs = latestLocate?.chapterPos?.coerceAtLeast(0)?.toLong()
             ?: publishedResult.book.durChapterPos.coerceAtLeast(0).toLong()
-        loadChapter(targetIndex, persistProgress, seekPositionMs = seekMs,
+        loadChapter(targetIndex, persistProgress || latestLocate != null, seekPositionMs = seekMs,
             requestIsCurrent = { routeLocateIsCurrent(latestLocate) },
             expectedContentEpoch = epoch)
-        // 书架书自动同步阅读进度
-        if (!publishedResult.book.isNotShelf) {
-            progressWriteGate.withLockBlocking {
-                if (contentEpoch == epoch) {
-                    progressSyncScope.launch {
-                        AppWebDavShared.syncProgress(
-                            book = publishedResult.book,
-                            manual = false,
-                        )
-                    }
-                }
-            }
+        if (latestLocate == null && startChapterIndex == null && contentEpoch == epoch) {
+            pullCloudProgress(publishedResult.book, targetIndex)
         }
     }
 
@@ -697,7 +679,7 @@ class VideoPlayViewModelShared(
                 null
             }
         },
-        write = { AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos) },
+        write = { AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos, systemCurrentTimeMillis()) },
         onCommittedLocked = {
             val oldUrl = chapterList?.getOrNull(index)?.url
             if (oldUrl != null) {
@@ -737,7 +719,7 @@ class VideoPlayViewModelShared(
     private fun uploadHandoffProgress(snapshot: ChapterProgressSnapshot) {
         if (snapshot.book.isNotShelf) return
         progressSyncScope.launch {
-            AppWebDavShared.syncProgress(book = snapshot.book, manual = false)
+            ChapterProgressStore.uploadSaved(snapshot.book.bookUrl)
         }
     }
 
@@ -847,6 +829,7 @@ class VideoPlayViewModelShared(
         requestIsCurrent: (() -> Boolean)? = null,
         /** provider 装载绑定的内容代次 (仅 provider 传值): 换代后旧 provider 零动作 */
         expectedContentEpoch: Int? = null,
+        acceptedCloudTime: Long? = null,
     ) {
         // 直投态没有章节可言: 入口 UI (选集网格 / 上下一条 / 刷新) 已按 isDirect 隐藏,
         // 快捷键等旁路调到这里就直接返回, 不得去读不存在的书源与章节表
@@ -986,7 +969,7 @@ class VideoPlayViewModelShared(
                             }
                         }
                         if (persistProgress && stillCurrent()) {
-                            saveRead(book, _curChapterIndex.value, 0L, chapter)
+                            saveRead(book, _curChapterIndex.value, overridePos?.toLong() ?: seekPositionMs, chapter, acceptedCloudTime)
                         }
                         if (stillCurrent()) {
                             upToc()
@@ -1076,7 +1059,7 @@ class VideoPlayViewModelShared(
                     }
                     // 持久化阅读进度 (固定本次的章参数, 不读之后可能的当前书)
                     if (persistProgress && stillCurrent()) {
-                        saveRead(book, _curChapterIndex.value, 0L, chapter)
+                        saveRead(book, _curChapterIndex.value, overridePos?.toLong() ?: seekPositionMs, chapter, acceptedCloudTime)
                     }
                     // 播到目录尾部时检查新章 (四模式共用 [ChapterTocUpdater]; 原版音视频没有此步,
                     // 追更书播到末章就停, 属缺陷)
@@ -1513,7 +1496,13 @@ class VideoPlayViewModelShared(
      * @param index 当前章节序号
      * @param positionMs 视频位置 (毫秒, 转 Int 写入 durChapterPos; 默认 0 = 章节切换重置)
      */
-    private suspend fun saveRead(book: Book, index: Int, positionMs: Long, chapter: BookChapter?) {
+    private suspend fun saveRead(
+        book: Book,
+        index: Int,
+        positionMs: Long,
+        chapter: BookChapter?,
+        acceptedCloudTime: Long? = null,
+    ) {
         val snapshot = progressWriteGate.snapshotBlocking { ticket ->
             if (staleProgressChapterUrl != null) return@snapshotBlocking null
             val chapterUrl = activeChapterUrl ?: return@snapshotBlocking null
@@ -1533,7 +1522,9 @@ class VideoPlayViewModelShared(
             )
         } ?: return
         runCatching {
-            ChapterProgressStore.save(snapshot)
+            if (ChapterProgressStore.save(snapshot, acceptedCloudTime) &&
+                acceptedCloudTime == null && !book.isNotShelf
+            ) progressSyncScope.launch { ChapterProgressStore.uploadSaved(book.bookUrl) }
         }.onFailure {
             AppLog.put("保存阅读进度出错: ${it.message}", it)
         }
@@ -1559,29 +1550,63 @@ class VideoPlayViewModelShared(
         activeChapterUrl = null
     }
 
-    /**
-     * 上传阅读进度到 WebDav (对照 app `BaseReadViewModel.uploadProgress` +
-     * `ReadBookViewModelShared.uploadProgressAwait`)。
-     *
-     * 走 [progressSyncScope] (不随 UI scope 取消), 先读 DB 最新行再上传,
-     * 避免内存 book 实体与 DB 不一致。仅在书架内 (非 notShelf) 且开启同步时上传。
-     */
     fun uploadProgress() {
         val book = curBook ?: return
         if (book.isNotShelf) return
-        progressSyncScope.launch {
-            AppWebDavShared.syncProgress(
-                book = book,
-                manual = false,
-            )
+        progressSyncScope.launch { ChapterProgressStore.uploadSaved(book.bookUrl) }
+    }
+
+    private var cloudProgressJob: Job? = null
+    private val _progressConflict = MutableStateFlow<BookProgress?>(null)
+    val progressConflict = _progressConflict.asStateFlow()
+
+    private fun pullCloudProgress(book: Book, index: Int) {
+        cloudProgressJob?.cancel()
+        if (book.isNotShelf) return
+        cloudProgressJob = contentScope.launch {
+            AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
+                if (curBook === book && _curChapterIndex.value == index && cloud.belongsTo(book) &&
+                    cloud.durChapterIndex in chapterList.orEmpty().indices
+                ) _progressConflict.value = cloud
+            })
         }
     }
 
-    /** 进入活跃期 (对照原版 VideoPlayActivity.onResume): 开始阅读计时。 */
-    fun onResume() {
-        // 直投不进阅读计时 (外部分享一个链接不构成任何一本书的阅读行为)
+    fun confirmSyncProgress(progress: BookProgress) {
+        val book = curBook ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(book)) return
+        dismissSyncProgress()
+        loadChapter(
+            progress.durChapterIndex,
+            seekPositionMs = progress.durChapterPos.coerceAtLeast(0).toLong(),
+            overridePos = progress.durChapterPos,
+            clearTocRequest = true,
+            acceptedCloudTime = progress.durChapterTime,
+        )
+    }
+
+    fun keepLocalProgress(progress: BookProgress, positionMs: Long, durationMs: Long) {
+        val book = curBook ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(book)) return
+        val snapshot = progressSnapshot(book, positionMs, durationMs)
+        dismissSyncProgress()
+        progressSyncScope.launch {
+            if (snapshot != null) ChapterProgressStore.keepLocal(snapshot, progress)
+            else ChapterProgressStore.keepSavedLocal(book.bookUrl, progress)
+        }
+    }
+
+    fun dismissSyncProgress() {
+        cloudProgressJob?.cancel()
+        _progressConflict.value = null
+    }
+
+    /** 进入活跃期：开始计时并检查已经打开的书。 */
+    fun onResume(syncProgress: Boolean) {
         if (isDirect) return
-        ReadTimeRecorder.start(ReadTimeRecorder.Source.VIDEO, curBook?.name ?: "")
+        val book = curBook
+        ReadTimeRecorder.start(ReadTimeRecorder.Source.VIDEO, book?.name ?: "")
+        if (syncProgress && book != null && activeChapterUrl != null) pullCloudProgress(book, _curChapterIndex.value)
     }
 
     /**
@@ -1589,16 +1614,17 @@ class VideoPlayViewModelShared(
      * saveRead + uploadProgress)。
      *
      * 两步编排:
-     * 1. [saveRead] books 表存 durChapterPos (片尾 -1 编码"停在章末", 对照 app)
+     * 1. [saveRead] books 表存 durChapterPos (片尾取负编码)
      * 2. [uploadProgress] WebDav 上传 (书架内且开启同步时)
      *
      * @param positionMs 当前播放位置 (毫秒)
      * @param durationMs 媒体总时长 (毫秒, 0 = 未知时长按原位置存)
      */
-    /** 视频位置的书内编码: 接近片尾存 -1 (停在章末, 下次从头播), 否则当前毫秒 (对照 app onPause)。 */
+    /** 片尾保留实际毫秒数并取负，重进仍从头播；兼容旧版 -1 标记。 */
     fun encodedLivePosition(positionMs: Long, durationMs: Long): Int {
+        val pos = positionMs.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
         val atEnd = durationMs > 0 && positionMs > durationMs - 1000L
-        return (if (atEnd) -1L else positionMs).toInt()
+        return if (atEnd) -pos else pos
     }
 
     fun onExit(positionMs: Long, durationMs: Long) {
@@ -1609,7 +1635,19 @@ class VideoPlayViewModelShared(
         // 结束视频计时 (对照 app onPause: ReadTimeRecorder.end)
         ReadTimeRecorder.end(ReadTimeRecorder.Source.VIDEO)
         ReadTimeRecorder.flushAll()
-        val snapshot = progressWriteGate.snapshotBlocking { ticket ->
+        val snapshot = progressSnapshot(book, positionMs, durationMs) ?: return
+        // books 表 durChapterPos + 通知书架 + WebDav 上传; 走 progressSyncScope, 不随 UI scope 取消。
+        // 先落库再上传 (与 old onPause 同顺序), 上传不阻塞退出
+        progressSyncScope.launch {
+            if (staleProgressChapterUrl == null) ChapterProgressStore.save(snapshot)
+            if (!snapshot.book.isNotShelf) {
+                ChapterProgressStore.uploadSaved(snapshot.book.bookUrl)
+            }
+        }
+    }
+
+    private fun progressSnapshot(book: Book, positionMs: Long, durationMs: Long): ChapterProgressSnapshot? =
+        progressWriteGate.snapshotBlocking { ticket ->
             val chapterUrl = activeChapterUrl ?: return@snapshotBlocking null
             val index = _curChapterIndex.value
             val chapter = chapterList?.firstOrNull { it.url == chapterUrl }
@@ -1624,17 +1662,7 @@ class VideoPlayViewModelShared(
                 stillCurrent = { staleProgressChapterUrl == null },
                 writeTicket = ticket,
             )
-        } ?: return
-        // books 表 durChapterPos + 通知书架 + WebDav 上传; 走 progressSyncScope, 不随 UI scope 取消。
-        // 先落库再上传 (与 old onPause 同顺序), 上传不阻塞退出
-        progressSyncScope.launch {
-            if (staleProgressChapterUrl == null) ChapterProgressStore.save(snapshot)
-            postEvent(EventBus.UP_BOOKSHELF, snapshot.book.bookUrl)
-            if (!snapshot.book.isNotShelf) {
-                AppWebDavShared.syncProgress(book = snapshot.book, manual = false)
-            }
         }
-    }
 
     /**
      * 构造视频书签 (不写库, 由调用方决定是否落库)。

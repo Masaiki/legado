@@ -28,6 +28,7 @@ import io.legado.app.ui.book.read.ReadBookEvents
 import io.legado.app.ui.book.read.ReadConfigChange
 import io.legado.app.ui.book.read.page.entities.TextChapterShared
 import io.legado.app.ui.root.screenModelScope
+import io.legado.app.utils.systemCurrentTimeMillis
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -159,7 +160,7 @@ open class ReadBookShared : CoroutineScope {
                 null
             }
         },
-        write = { AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos) },
+        write = { AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos, systemCurrentTimeMillis()) },
         onCommittedLocked = {
             activeChapterUrl = null
             onCommittedLocked()

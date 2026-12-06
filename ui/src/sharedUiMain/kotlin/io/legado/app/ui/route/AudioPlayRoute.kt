@@ -1,5 +1,6 @@
 package io.legado.app.ui.route
 
+import io.legado.app.help.book.recordPositionBeforeShelving
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.Text
@@ -25,9 +26,9 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import io.legado.app.constant.AppLog
-import io.legado.app.constant.BookType
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
+import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.Bookmark
 import io.legado.app.help.IntentData
 import io.legado.app.help.book.delBookCore
@@ -35,6 +36,7 @@ import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.isMediaDirBook
 import io.legado.app.help.book.isAudio
 import io.legado.app.help.book.removeType
+import io.legado.app.help.book.toggleBookshelfCore
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.IoDispatcher
@@ -59,6 +61,7 @@ import io.legado.app.ui.book.manage.confirmShelfDelete
 import io.legado.app.ui.book.manage.startShelfDelete
 import io.legado.app.ui.compose.component.AlertButton
 import io.legado.app.ui.compose.component.AppAlertDialog
+import io.legado.app.ui.compose.component.ReadingProgressDialog
 import io.legado.app.ui.compose.platform.AppShortcutHandler
 import io.legado.app.ui.compose.platform.MediaKeyLongPressState
 import io.legado.app.ui.compose.platform.hasActiveBackLayer
@@ -210,7 +213,22 @@ fun AudioPlayRoute(
     // 退出音频页: 落库进度 + 通知书架刷新 (对齐阅读器/视频/漫画行为, 回归 2026-08)。
     // 挂本页 Lifecycle 的"在栈期间" (STARTED): 出栈才落库, 被压栈 (进书源编辑等) 不落。
     // saveRead 内部会发 UP_BOOKSHELF 让书架重启分组流强制重查 durChapterTime
-    OnRouteLifecycle(onLeave = { AudioPlayShared.saveRead() })
+    OnRouteLifecycle(
+        minState = Lifecycle.State.RESUMED,
+        onEnter = screenModel::syncProgressOnResume,
+        onLeave = { AudioPlayShared.saveRead() },
+    )
+    val syncProgress by screenModel.progressConflict.collectAsState()
+    syncProgress?.takeIf { progress -> AudioPlayShared.book?.let(progress::belongsTo) == true }?.let { progress ->
+        ReadingProgressDialog(
+            cloud = progress,
+            localIndex = AudioPlayShared.durChapterIndex,
+            chapters = AudioPlayShared.chapterList.orEmpty(),
+            onJump = { screenModel.confirmSyncProgress(progress) },
+            onKeep = { screenModel.keepLocalProgress(progress) },
+            onDismiss = screenModel::dismissSyncProgress,
+        )
+    }
 
     // 可见性入账: 本页 RESUMED (栈顶且 app 在前台) 才需要 PCM 供光效使用; 被盖住/退后台
     // 即开 offload 省电。不用单个布尔: 换书时旧页退场与新页进场同帧发生, 按页 id 记账后
@@ -679,16 +697,15 @@ fun AudioPlayRoute(
                 // 放入书架: save book + insert chapters + set inBookshelf (对照 Activity okButton)
                 scope.launch(IoDispatcher) {
                     AudioPlayShared.book?.let { b ->
-                        b.removeType(BookType.notShelf)
-                        val bookDao = AppDbProviders.get().bookDao
-                        if (bookDao.has(b.bookUrl)) {
-                            bookDao.update(b)
-                        } else {
-                            bookDao.insert(b)
+                        AudioPlayShared.progressSnapshot()?.let { snapshot ->
+                            b.recordPositionBeforeShelving(
+                                snapshot.durChapterIndex, snapshot.durChapterPos, snapshot.chapter?.title,
+                            )
                         }
-                        AudioPlayShared.chapterList?.let { chapters ->
-                            AppDbProviders.get().bookChapterDao.insert(*chapters.toTypedArray())
-                        }
+                        val previous = BookProgress(b)
+                        b.toggleBookshelfCore(inBookshelf = false, chapters = AudioPlayShared.chapterList)
+                        val adopted = BookProgress(b)
+                        if (!adopted.sameReadingPosition(previous)) AudioPlayShared.setProgress(adopted)
                         AudioPlayShared.inBookshelf = true
                     }
                     navigator.pop(RouteResultPayload.Ok)

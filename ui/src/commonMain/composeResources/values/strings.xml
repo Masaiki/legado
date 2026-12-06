@@ -1797,4 +1797,9 @@
     <string name="dialog_preview_group_dialog">Dialogs</string>
     <string name="dialog_preview_group_sheet">Bottom sheets</string>
     <string name="dialog_preview_group_base">Base shells</string>
+    <string name="reading_progress_title">Reading progress</string>
+    <string name="reading_progress_message">Another device reached “%2$s” at %1$s. You are at “%3$s”.</string>
+    <string name="reading_progress_jump">Jump there</string>
+    <string name="reading_progress_keep">Stay here</string>
+    <string name="reading_progress_chapter">Chapter %1$d</string>
 </resources>

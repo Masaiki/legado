@@ -160,7 +160,6 @@ class MangaReaderScreenModel : ScreenModel {
                 hideMangaTitle = prefs.getBoolean(PreferKey.hideMangaTitle, false),
                 // 旧版可写入大于 30 的值, 读入时按运行时有效值收敛到 30; -1 表示不限制
                 preDownloadNum = prefs.getInt(PreferKey.mangaPreDownloadNum, 10).coerceIn(-1, 30),
-                syncBookProgressPlus = prefs.getBoolean(PreferKey.syncBookProgressPlus, false),
                 horizontal = true,
                 autoPageSpeed = prefs.getInt(PreferKey.mangaAutoPageSpeed, 3),
                 grayEnabled = prefs.getBoolean(PreferKey.enableMangaGray, false),
@@ -858,7 +857,6 @@ class MangaReaderScreenModel : ScreenModel {
                 // 旧内容退休与旧快照落库后、装载前提交, 失败在链内发布错误不回调 success;
                 // success 只消费该已提交请求的结果, 不读可变的全局待定位
                 val tocIndex = pendingLocateIndex.takeIf { pendingLocateGeneration != null }
-                // chapterChanged 由本次目录选章提交结果推导 (Committed = 异章), 不再经路由传递
                 shared.initData(
                     book = event.book,
                     overrideIndex = tocIndex ?: -1,
@@ -969,11 +967,14 @@ class MangaReaderScreenModel : ScreenModel {
     fun confirmSyncProgress(progress: BookProgress) {
         // 守卫拒绝 (章号越界/位置未变) 时不发定位请求: 该请求对应的章并未生效
         if (shared.confirmSyncProgress(progress)) {
-            requestJumpTo(progress.durChapterIndex, abs(progress.durChapterPos))
+            requestJumpTo(progress.durChapterIndex, progress.chapterPositionForReading())
         }
     }
 
-    /** 用户取消同步云端进度 (对照 app 端 noButton) */
+    val progressConflict = shared.progressConflict
+    val progressChapterIndex = shared.durChapterIndex
+
+    fun keepLocalProgress(progress: BookProgress) = shared.keepLocalProgress(progress)
     fun dismissSyncProgress() = shared.dismissSyncProgress()
 
     override fun onPreRemoved() {

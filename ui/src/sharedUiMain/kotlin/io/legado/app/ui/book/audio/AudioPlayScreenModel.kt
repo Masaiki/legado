@@ -9,6 +9,7 @@ import io.legado.app.constant.Status
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.data.entities.BookProgress
 import io.legado.app.help.AppWebDavShared
 import io.legado.app.help.book.BookChapterLoader
 import io.legado.app.help.book.isNotShelf
@@ -19,6 +20,7 @@ import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.AudioPlayShared
+import io.legado.app.model.chapter.ChapterProgressStore
 import io.legado.app.model.chapter.SelectionCommitResult
 import io.legado.app.model.Lrc
 import io.legado.app.model.audioCoverFallback
@@ -402,6 +404,7 @@ class AudioPlayScreenModel : ScreenModel {
             return
         }
         directUrl = route.url
+        dismissSyncProgress()
         // 与书籍目标交接同一顺序: 先捕获旧书最后进度 → 旧初始化退休 → 落库 → 接纳直投 → 起播
         val handoffSnapshot = AudioPlayShared.progressSnapshot(forHandoff = true)
         val previousInit = initJob
@@ -413,6 +416,9 @@ class AudioPlayScreenModel : ScreenModel {
             if (handoffSnapshot != null) {
                 withContext(NonCancellable) {
                     AudioPlayShared.saveReadSnapshot(handoffSnapshot)
+                }
+                if (!handoffSnapshot.book.isNotShelf) Coroutine.async {
+                    ChapterProgressStore.uploadSaved(handoffSnapshot.book.bookUrl)
                 }
             }
             withContext(mainDispatcher) {
@@ -492,7 +498,10 @@ class AudioPlayScreenModel : ScreenModel {
                 }
                 val previousInitJob = initJob
                 // 换内容时先关闭旧普通写权; 交接票据仍完成旧内容最后保存。
-                if (replaceContent) AudioPlayShared.invalidateProgressWrite()
+                if (replaceContent) {
+                    dismissSyncProgress()
+                    AudioPlayShared.invalidateProgressWrite()
+                }
                 previousInitJob?.cancel()
                 initJob = scope.launch {
                     // 1) 旧初始化真正退休 (含其在飞装载/挂起云拉取)
@@ -501,6 +510,9 @@ class AudioPlayScreenModel : ScreenModel {
                     if (handoffSnapshot != null) {
                         withContext(NonCancellable) {
                             AudioPlayShared.saveReadSnapshot(handoffSnapshot)
+                        }
+                        if (!handoffSnapshot.book.isNotShelf) Coroutine.async {
+                            ChapterProgressStore.uploadSaved(handoffSnapshot.book.bookUrl)
                         }
                     }
                     // 目录选章进度提交: 旧内容保存与退休完成后、新书装载前——owner 门禁
@@ -651,23 +663,7 @@ class AudioPlayScreenModel : ScreenModel {
                         true
                     }
                     if (!accepted) return@launch
-                    // 同步云端进度: 挂本次初始化的子任务, 被新初始化取代时随之取消, 旧云结果不能改新书
-                    if (AudioPlayShared.inBookshelf) {
-                        launch {
-                            AppWebDavShared.syncProgress(
-                                book = book,
-                                manual = false,
-                                onNewProgress = { progress ->
-                                    if (AudioPlayShared.book?.bookUrl == book.bookUrl &&
-                                        progress.durChapterIndex < book.simulatedTotalChapterNum()
-                                    ) {
-                                        AudioPlayShared.setProgress(progress)
-                                        Toasters.get().toast("已同步最新音频播放进度")
-                                    }
-                                }
-                            )
-                        }
-                    }
+                    if (pendingLocateIndex == null && event.tocCommit == null) pullCloudProgress(book)
                     // 书签/路由定位: 目录已提交且本目标仍是当前内容时, 取最新一次待定位施加
                     // (初始定位与后到的同书定位走同一字段; 被新初始化取代后不施加)
                     if (routeKey != null && acceptedContentKey == routeKey) {
@@ -784,6 +780,54 @@ class AudioPlayScreenModel : ScreenModel {
         return list
     }
 
+    private var cloudProgressJob: Job? = null
+    private val _progressConflict = MutableStateFlow<BookProgress?>(null)
+    val progressConflict = _progressConflict.asStateFlow()
+
+    fun syncProgressOnResume() {
+        AudioPlayShared.progressSnapshot()?.book?.let(::pullCloudProgress)
+    }
+
+    private fun pullCloudProgress(book: Book) {
+        cloudProgressJob?.cancel()
+        if (book.isNotShelf) return
+        val index = AudioPlayShared.durChapterIndex
+        cloudProgressJob = scope.launch {
+            AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
+                val local = BookProgress(book).copy(
+                    durChapterIndex = AudioPlayShared.durChapterIndex,
+                    durChapterPos = AudioPlayShared.durChapterPos,
+                )
+                if (AudioPlayShared.book === book && local.durChapterIndex == index &&
+                    cloud.belongsTo(book) && cloud.isNewerReadingProgressThan(local)
+                ) _progressConflict.value = cloud
+            })
+        }
+    }
+
+    fun confirmSyncProgress(progress: BookProgress) {
+        val book = AudioPlayShared.book ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(book)) return
+        dismissSyncProgress()
+        AudioPlayShared.setProgress(progress)
+    }
+
+    fun keepLocalProgress(progress: BookProgress) {
+        val book = AudioPlayShared.book ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(book)) return
+        val snapshot = AudioPlayShared.progressSnapshot()
+        dismissSyncProgress()
+        Coroutine.async {
+            if (snapshot != null) ChapterProgressStore.keepLocal(snapshot, progress)
+            else ChapterProgressStore.keepSavedLocal(book.bookUrl, progress)
+        }.onError { AppLog.put("保留音频进度失败", it) }
+    }
+
+    fun dismissSyncProgress() {
+        cloudProgressJob?.cancel()
+        _progressConflict.value = null
+    }
+
     override fun onPreRemoved() {
         // 导航 pop 动画开始前先落库音频进度 (对照原版返回键按下即保存): 不等动画播完后的
         // retain → onCleared; 音频后台继续播时此处存的是退出界面瞬间进度, onCleared 的
@@ -806,7 +850,7 @@ class AudioPlayScreenModel : ScreenModel {
             Coroutine.async {
                 // 退出最终落库: 很小的不可取消段 (只写库), 之后才上云
                 withContext(NonCancellable) { AudioPlayShared.saveReadSnapshot(snapshot) }
-                AppWebDavShared.syncProgress(book = snapshot.book, manual = false)
+                ChapterProgressStore.uploadSaved(snapshot.book.bookUrl)
             }.onError {
                 AppLog.put("上传音频进度失败\n${it.message}", it)
             }

@@ -376,13 +376,13 @@ fun BookInfoRoute(
             )
         }
 
-        // 置顶: 更新 order + durChapterTime
+        // 置顶只调整书架顺序。
         override fun onTopBook() {
             val b = state.book ?: book
             scope.launch(IoDispatcher) {
-                b.order = AppDbProviders.get().bookDao.minOrder() - 1
-                b.durChapterTime = systemCurrentTimeMillis()
-                AppDbProviders.get().bookDao.update(b)
+                val bookDao = AppDbProviders.get().bookDao
+                b.order = bookDao.minOrder() - 1
+                bookDao.upOrder(b.bookUrl, b.order)
             }
         }
 
@@ -722,7 +722,7 @@ fun BookInfoRoute(
                                 if (!chapterHandoff) {
                                     scope.launch(IoDispatcher) {
                                         AppDbProviders.get().bookDao.upDurChapter(
-                                            b.bookUrl, b.durChapterIndex, b.durChapterPos
+                                            b.bookUrl, payload.chapterIndex, payload.chapterPos, systemCurrentTimeMillis()
                                         )
                                     }
                                 }

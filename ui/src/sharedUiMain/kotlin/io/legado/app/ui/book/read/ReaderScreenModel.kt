@@ -1058,6 +1058,7 @@ class ReaderScreenModel(
                     (target.generation == null || readBook.tocRequestGeneration == target.generation)
             },
             routePendingValid = { pendingLocateIndex != null },
+            success = { viewModel.uploadProgress() },
             onAccepted = {
                 // VM 装载任务在默认调度器上完成; pending 字段归 Main, 清除条件在门禁内复核。
                 scope.launch(mainDispatcher) {
@@ -1197,6 +1198,8 @@ class ReaderScreenModel(
                     isContentSwitch = isContentSwitch,
                 )
                 // 目录结果已在手时按 URL 消费路由待定位; 没有 pending 才走原裸 index 装载。
+                val explicitLocation = pendingLocateIndex != null ||
+                    request.chapterIndex != null || request.tocCommitIndex != null
                 val pendingApplied = if (request.routeKey != null) {
                     applyPendingLocate()
                 } else {
@@ -1219,7 +1222,8 @@ class ReaderScreenModel(
                     if (request.routeKey != null) applyPendingLocate()
                 }
                 // 打开书即同步云进度; 非本地书无书源时自动换源
-                viewModel.syncProgressOnBookOpen(target, isSameBook)
+                if (explicitLocation) viewModel.dismissSyncProgress()
+                else viewModel.syncProgressOnBookOpen(target, isSameBook)
                 if (!target.isLocal && readBook.bookSource.value == null) {
                     autoChangeSource(target.name, target.author)
                 }
@@ -1528,24 +1532,22 @@ class ReaderScreenModel(
      * 由 ReaderRoute 的 [io.legado.app.ui.root.OnRouteLifecycle] 调用。
      *
      * - 开始阅读计时 (原版 onResume 首行 ReadTimeRecorder.start(READ_BOOK))
-     * - web 端阅读时, app 处于阅读界面, 本地记录会覆盖 web 保存的进度, 在此处恢复
-     *   (原版 onResume else 分支: webBookProgress?.let { setProgress; 置 null })
+     * - 同设备 Web 的待消费进度也按时间和位置判断，较新时交给用户决定。
      *
      * 网络监听/广播注册/时间刷新等由平台 actual 接入。
      */
     fun onResume() {
+        val wasReading = progressUploadedIdentity != null
         progressUploadedIdentity = null
         ReadTimeRecorder.start(
             ReadTimeRecorder.Source.READ_BOOK,
             readBook.book.value?.name ?: ""
         )
         readBook.webBookProgressValue?.let {
-            // 排版路径落位, 见 restoreLastBookProgress
-            viewModel.markUserChapterSelection()
-            viewModel.setProgress(it)
+            viewModel.offerWebProgress(it)
             readBook.updateWebBookProgress(null)
         }
-        viewModel.syncProgressOnResume()
+        if (wasReading) viewModel.syncProgressOnResume()
     }
 
     // region 选中文字动作回调（T1: app/desktop 两端 onReplace/onBookmark/onSearchContent 提为共享）

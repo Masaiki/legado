@@ -32,6 +32,7 @@ import io.legado.app.ui.book.video.VideoPlayerScreenContent
 import io.legado.app.ui.compose.component.AlertButton
 import io.legado.app.ui.compose.component.AppAlertDialog
 import io.legado.app.ui.compose.component.OverflowMenu
+import io.legado.app.ui.compose.component.ReadingProgressDialog
 import io.legado.app.ui.compose.platform.AppBackHandler
 import io.legado.app.ui.compose.platform.AppShortcutHandler
 import io.legado.app.ui.compose.platform.MediaKeyLongPressState
@@ -136,6 +137,18 @@ fun VideoPlayRoute(
         onEnter = { screenModel.onResume() },
         onLeave = { screenModel.onPause() },
     )
+    val syncProgress by screenModel.shared.progressConflict.collectAsState()
+    syncProgress?.takeIf { progress -> screenModel.shared.curBook?.let(progress::belongsTo) == true }?.let { progress ->
+        ReadingProgressDialog(
+            cloud = progress,
+            localIndex = state.curChapterIndex,
+            chapters = state.chapters,
+            onJump = { screenModel.shared.confirmSyncProgress(progress) },
+            onKeep = { screenModel.keepLocalProgress(progress) },
+            onDismiss = screenModel.shared::dismissSyncProgress,
+        )
+    }
+
 
     // 订阅子页结果回填 (对照 Activity bookInfoResult/sourceEditResult)
     LaunchedEffect(Unit) {

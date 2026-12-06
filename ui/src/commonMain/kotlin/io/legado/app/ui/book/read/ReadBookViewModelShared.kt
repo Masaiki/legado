@@ -24,6 +24,7 @@ import io.legado.app.help.book.delBookCore
 import io.legado.app.help.book.isEpub
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.toggleBookshelfCore
+import io.legado.app.help.book.recordPositionBeforeShelving
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.IoDispatcher
@@ -91,6 +92,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import okio.FileNotFoundException
@@ -468,6 +470,7 @@ class ReadBookViewModelShared(
      *  门禁的原版本递增——它清的正是提交者自己的施加资格。 */
     fun markUserChapterSelection(userAction: Boolean = true) {
         if (userAction) {
+            dismissSyncProgress()
             readBook.progressGate().withLockBlocking {
                 chapterSelectionEpoch.incrementAndGet()
                 readBook.tocRequestGeneration = null
@@ -2287,6 +2290,7 @@ class ReadBookViewModelShared(
     fun clearPublishedIdentity() {
         publishedContentKey = null
         lastShownChapterUrl = null
+        _progressConflict.value = null
     }
 
     /** 本书里当前章正文真实发布时的书键 (半初始化/失败的书不登记)。 */
@@ -2355,19 +2359,8 @@ class ReadBookViewModelShared(
      */
     private val progressSyncScope = screenModelScope("阅读进度同步", IoDispatcher)
 
-    /**
-     * 打开书时同步云进度（对照原版 ReadBookViewModel.initBook 的同步段）：
-     * 每次打开书都触发，仅同书 + 朗读运行中跳过（原版 `!(isSameBook && BaseReadAloudService.isRun)`）。
-     * 原版另有 chapterChanged 跳过（intent extra，shared 无对应概念）与 inBookshelf 守卫；
-     * 同步入口由 ReaderScreenModel.initBook 调用，换章等 loadChapter 路径不触发。
-     *
-     * 注意：原版 initBook 每次调用都同步，不存在“每本书只同步一次”的限频；
-     * 云端较新时弹确认框（[ReadBookEvents.newProgressConfirm]），确认后云端进度回写，
-     * 下次进入比对相等不再弹，不会重复打扰。
-     */
     fun syncProgressOnBookOpen(book: Book, isSameBook: Boolean) {
         if (isSameBook && ReadBookPlatforms.get().isReadAloudRun) return
-        // 基础「同步阅读进度」即在开书时拉取比对 (原版 Android 开书同样走基础开关), 各端一致
         pullCloudProgress(book)
     }
 
@@ -2378,22 +2371,35 @@ class ReadBookViewModelShared(
     }
 
     private var cloudProgressJob: Job? = null
+    private val _progressConflict = MutableStateFlow<BookProgress?>(null)
+    val progressConflict = _progressConflict.asStateFlow()
 
-    /** 打开或恢复阅读时只拉取，云端位置超前时复用原有确认框。 */
     private fun pullCloudProgress(book: Book) {
         cloudProgressJob?.cancel()
         if (book.isNotShelf || !AppConfigProviders.get().syncBookProgress) return
+        val selectionVersion = chapterSelectionVersion
         cloudProgressJob = contentScope.launch {
-            val cloud = AppWebDavShared.getBookProgress(book) ?: return@launch
-            if (!AppConfigProviders.get().syncBookProgress || readBook.book.value !== book) return@launch
-            val local = BookProgress(book).copy(
-                durChapterIndex = readBook.durChapterIndex.value,
-                durChapterPos = readBook.durChapterPos.value,
-            )
-            if (cloud.compareReadingPosition(local) > 0) {
-                ReadBookEvents.postConfirmNewProgress(cloud)
-            }
+            readBook.curTextChapter.first { it != null }
+            if (readBook.book.value !== book || selectionVersion != chapterSelectionVersion) return@launch
+            AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
+                if (selectionVersion == chapterSelectionVersion) showProgressConflict(book, cloud)
+            })
         }
+    }
+
+    private fun showProgressConflict(book: Book, cloud: BookProgress) {
+        val snapshot = currentProgressSnapshot() ?: return
+        if (snapshot.book !== book || !cloud.belongsTo(book)) return
+        val local = BookProgress(book).copy(
+            durChapterIndex = snapshot.durChapterIndex,
+            durChapterPos = snapshot.durChapterPos,
+        )
+        if (cloud.isNewerReadingProgressThan(local)) _progressConflict.value = cloud
+    }
+
+    fun offerWebProgress(progress: BookProgress) {
+        val book = readBook.book.value ?: return
+        showProgressConflict(book, progress)
     }
 
     /**
@@ -2410,32 +2416,43 @@ class ReadBookViewModelShared(
     fun setProgress(progress: BookProgress, onLoaded: (() -> Unit)? = null): Boolean {
         if (progress.durChapterIndex !in 0 until readBook.chapterSize) return false
         if (readBook.durChapterIndex.value == progress.durChapterIndex &&
-            readBook.durChapterPos.value == progress.durChapterPos
+            BookProgress(readBook.book.value ?: return false).copy(
+                durChapterIndex = readBook.durChapterIndex.value, durChapterPos = readBook.durChapterPos.value,
+            ).sameReadingPosition(progress)
         ) return false
         readBook.progressState {
             readBook.clearActiveChapterLocked()
             readBook.clearTextChapter()
             readBook.updateDurChapterIndex(progress.durChapterIndex)
-            readBook.updateDurChapterPos(progress.durChapterPos)
+            readBook.updateDurChapterPos(progress.chapterPositionForReading())
         }
         // 对照原版 setProgress → loadContent(resetPageOffset = true): 跳进度归零滚动偏移
         loadChapterInternal(progress.durChapterIndex, null, keepScrollOffset = false, success = onLoaded)
         return true
     }
 
-    /**
-     * 用户确认同步云端进度（原版 ReadBookActivity.sureNewProgress okButton → ReadBook.setProgress）：
-     * 跳转后落库。
-     */
     fun confirmSyncProgress(progress: BookProgress) {
-        ReadBookEvents.clearNewProgressConfirm()
+        val book = readBook.book.value ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(book)) return
         markUserChapterSelection()
-        setProgress(progress, onLoaded = ::saveProgress)
+        lastShownChapterUrl = null
+        setProgress(progress, onLoaded = {
+            currentProgressSnapshot()?.let { snapshot ->
+                contentScope.launch(IoDispatcher) { ChapterProgressStore.save(snapshot, progress.durChapterTime) }
+            }
+        })
     }
 
-    /** 用户取消同步云端进度：仅清事件 replay 缓存，避免 UI 重建时重复弹窗。 */
+    fun keepLocalProgress(progress: BookProgress) {
+        val snapshot = currentProgressSnapshot() ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(snapshot.book)) return
+        dismissSyncProgress()
+        progressSyncScope.launch { ChapterProgressStore.keepLocal(snapshot, progress) }
+    }
+
     fun dismissSyncProgress() {
-        ReadBookEvents.clearNewProgressConfirm()
+        cloudProgressJob?.cancel()
+        _progressConflict.value = null
     }
 
     /**
@@ -2827,8 +2844,17 @@ class ReadBookViewModelShared(
     fun addToBookshelf(success: (() -> Unit)? = null) {
         val book = readBook.book.value ?: return
         val chapters = readBook.chapterList.value
+        val snapshot = currentProgressSnapshot()
         scope.launch {
+            if (snapshot?.book === book) {
+                book.recordPositionBeforeShelving(
+                    snapshot.durChapterIndex, snapshot.durChapterPos, snapshot.chapter?.title,
+                )
+            }
+            val previous = BookProgress(book)
             book.toggleBookshelfCore(inBookshelf = false, chapters = chapters)
+            val adopted = BookProgress(book)
+            if (readBook.book.value === book && !adopted.sameReadingPosition(previous)) setProgress(adopted)
             success?.invoke()
         }
     }
@@ -3312,7 +3338,7 @@ class ReadBookViewModelShared(
             AppWebDavShared.syncProgress(
                 book = book,
                 manual = true,
-                onNewProgress = { ReadBookEvents.postConfirmNewProgress(it) },
+                onNewProgress = { showProgressConflict(book, it) },
                 onUploadSuccess = uploadSuccessAction,
                 onSyncEqual = syncSuccessAction,
             )

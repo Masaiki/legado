@@ -34,7 +34,6 @@ import io.legado.app.constant.AppConst
 import io.legado.app.constant.PageAnim
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
-import io.legado.app.data.entities.BookProgress
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.book.copyProgressFrom
 import io.legado.app.help.book.isLocal
@@ -98,6 +97,7 @@ import io.legado.app.ui.book.read.page.entities.PageDirectionShared
 import io.legado.app.ui.book.read.page.turnPage
 import io.legado.app.ui.compose.component.AlertButton
 import io.legado.app.ui.compose.component.AppAlertDialog
+import io.legado.app.ui.compose.component.ReadingProgressDialog
 import io.legado.app.ui.compose.platform.AppBackHandler
 import io.legado.app.ui.compose.platform.AppShortcutHandler
 import io.legado.app.ui.compose.platform.KeyRepeatPolicy
@@ -130,14 +130,12 @@ import legado.ui.generated.resources.chapter_pay
 import legado.ui.generated.resources.chapter_jump_confirm
 import legado.ui.generated.resources.chapter_jump_confirm_msg
 import legado.ui.generated.resources.check_add_bookshelf
-import legado.ui.generated.resources.cloud_progress_exceeds_current
 import legado.ui.generated.resources.draw
 import legado.ui.generated.resources.name
 import legado.ui.generated.resources.no
 import legado.ui.generated.resources.ok
 import legado.ui.generated.resources.read_aloud_pause
 import legado.ui.generated.resources.restore_last_book_process
-import legado.ui.generated.resources.sync_book_progress_t
 import legado.ui.generated.resources.yes
 import org.jetbrains.compose.resources.stringResource
 
@@ -723,29 +721,16 @@ fun ReaderRoute(
         }
     }
 
-    // 云进度同步确认对话框 (对照 app 端 ReadBookActivity.sureNewProgress)
-    var syncProgress by remember { mutableStateOf<BookProgress?>(null) }
-    LaunchedEffect(screenModel) {
-        ReadBookEvents.newProgressConfirm.collect { progress ->
-            syncProgress = progress
-        }
-    }
-    syncProgress?.let { progress ->
-        AppAlertDialog(
-            onDismissRequest = {
-                screenModel.viewModel.dismissSyncProgress()
-                syncProgress = null
-            },
-            title = stringResource(Res.string.sync_book_progress_t),
-            message = stringResource(Res.string.cloud_progress_exceeds_current),
-            okButton = AlertButton(stringResource(Res.string.ok)) {
-                screenModel.viewModel.confirmSyncProgress(progress)
-                syncProgress = null
-            },
-            cancelButton = AlertButton(stringResource(Res.string.no)) {
-                screenModel.viewModel.dismissSyncProgress()
-                syncProgress = null
-            },
+    val syncProgress by screenModel.viewModel.progressConflict.collectAsState()
+    val syncChapterIndex by screenModel.viewModel.durChapterIndex.collectAsState()
+    syncProgress?.takeIf { progress -> currentBook?.let(progress::belongsTo) == true }?.let { progress ->
+        ReadingProgressDialog(
+            cloud = progress,
+            localIndex = syncChapterIndex,
+            chapters = screenModel.viewModel.chapterList.value,
+            onJump = { screenModel.viewModel.confirmSyncProgress(progress) },
+            onKeep = { screenModel.viewModel.keepLocalProgress(progress) },
+            onDismiss = screenModel.viewModel::dismissSyncProgress,
         )
     }
 

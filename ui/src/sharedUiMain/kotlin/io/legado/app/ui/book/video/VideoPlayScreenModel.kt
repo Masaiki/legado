@@ -8,12 +8,14 @@ import androidx.compose.ui.Modifier
 import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.Bookmark
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.VideoResolution
 import io.legado.app.help.book.ContentProcessorProviders
 import io.legado.app.help.book.isNotShelf
+import io.legado.app.help.book.recordPositionBeforeShelving
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
@@ -877,7 +879,7 @@ class VideoPlayScreenModel : ScreenModel {
     }
 
     /**
-     * 旧内容进度快照: 视频位置/时长从控制器真读, 片尾按 -1 编码停章末。
+     * 旧内容进度快照: 视频位置/时长从控制器真读, 片尾按负数编码停章末。
      *
      * 无书 (直投) 不保存; 媒体已卸载且位置为 0 时也不保存 (避免把看了一半的位置抹成 0)。
      */
@@ -886,7 +888,6 @@ class VideoPlayScreenModel : ScreenModel {
         val pos = c.positionMs
         val dur = c.durationMs
         if (pos <= 0L && c.playback.value.idle) return null
-        val atEnd = dur > 0 && pos > dur - 1000L
         return shared.progressSnapshot(bypassSelection = true) { ticket ->
             if (shared.isProgressDetached) return@progressSnapshot null
             val book = shared.curBook ?: return@progressSnapshot null
@@ -899,7 +900,7 @@ class VideoPlayScreenModel : ScreenModel {
             ChapterProgressSnapshot(
                 book = book,
                 durChapterIndex = index,
-                durChapterPos = (if (atEnd) -1L else pos).toInt(),
+                durChapterPos = shared.encodedLivePosition(pos, dur),
                 chapter = chapter,
                 chapterUrl = chapterUrl,
                 stillCurrent = { !shared.isProgressDetached },
@@ -1310,12 +1311,25 @@ class VideoPlayScreenModel : ScreenModel {
     fun onToggleShelf() {
         val book = shared.curBook ?: return
         val inShelf = !book.isNotShelf
+        if (!inShelf) captureOutgoingProgress()?.let { snapshot ->
+            book.recordPositionBeforeShelving(
+                snapshot.durChapterIndex, snapshot.durChapterPos, snapshot.chapter?.title,
+            )
+        }
+        val previous = BookProgress(book)
         PlatformCapabilityProviders.get().toggleBookshelf(
             book, inShelf, scope = scope, stages = importStages, onComplete = { result ->
                 // null = 下架成功: 上一版只接 true/false → 书已删但星永远亮着,
                 // 再点又是“删一本不存在的书”
                 val nowInShelf = if (result == null) false else result
                 _state.update { it.copy(inShelf = nowInShelf) }
+                val adopted = BookProgress(book)
+                if (result == true && !inShelf && shared.curBook === book && !adopted.sameReadingPosition(previous)) {
+                    shared.loadChapter(
+                        adopted.durChapterIndex, persistProgress = false,
+                        seekPositionMs = adopted.durChapterPos.coerceAtLeast(0).toLong(),
+                    )
+                }
             },
             // 上架时把已装载的目录一并落库 (对照原 addToBookshelf), 否则进阅读页要回源再拉一次
             chapters = shared.chapters,
@@ -1435,10 +1449,15 @@ class VideoPlayScreenModel : ScreenModel {
     /** 当前倍速 (键盘长按前快照用): 直读控制器快照, 不在 UiState 里缓存副本 */
     fun currentSpeed(): Float = controller?.playback?.value?.speed ?: 1f
 
+    fun keepLocalProgress(progress: BookProgress) {
+        val player = controller
+        shared.keepLocalProgress(progress, player?.positionMs ?: 0L, player?.durationMs ?: 0L)
+    }
+
     /** 进入活跃期 (对照原版 onResume): 开始计时; 重开 [exited] 让本次活跃期结束时能再保存。 */
     fun onResume() {
+        shared.onResume(syncProgress = exited)
         exited = false
-        shared.onResume()
         // 进入可见期: 登记为当前视频播放器 (Android 退到后台暂停据此定位)
         platform?.onControllerVisible(controller)
     }

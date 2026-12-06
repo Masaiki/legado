@@ -1,7 +1,6 @@
 package io.legado.app.ui.book.manga
 
 import io.legado.app.constant.AppLog
-import io.legado.app.constant.EventBus
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
@@ -42,14 +41,13 @@ import io.legado.app.ui.book.manga.entities.MangaChapter
 import io.legado.app.ui.book.manga.entities.MangaContent
 import io.legado.app.ui.book.manga.entities.MangaPage
 import io.legado.app.ui.book.manga.entities.ReaderLoading
-import io.legado.app.ui.book.read.ReadBookEvents
 import io.legado.app.ui.root.BookContentKey
 import io.legado.app.ui.root.BookRef
 import io.legado.app.ui.root.asBook
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.mapIndexed
-import io.legado.app.utils.postEvent
 import kotlin.concurrent.Volatile
+import io.legado.app.utils.systemCurrentTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -63,6 +61,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.isActive
@@ -113,7 +112,6 @@ data class ChapterMoveOwner(
  *   setRecyclerViewPreloader 的预载窗口; -1 表示数量不限制, 0 关闭, 1..30 为有限窗口;
  *   章节批量预下载原版走小说的 AppConfig.preDownloadNum, 不在本配置内,
  *   见 [MangaReaderViewModelShared.preDownload]), 默认 10
- * @param syncBookProgressPlus 是否启用增强版进度同步 (对应 AppConfig.syncBookProgressPlus), 默认 false
  * @param horizontal 横向翻页模式 (对应 Book.ReadConfig.mangaHorizontal), 默认 true
  * @param autoPageSpeed 自动翻页速度 (对应 AppConfig.mangaAutoPageSpeed), 默认 3
  * @param grayEnabled 灰度滤镜 (对应 AppConfig.enableMangaGray), 默认 false
@@ -125,7 +123,6 @@ data class ChapterMoveOwner(
 data class MangaReaderConfig(
     val hideMangaTitle: Boolean = false,
     val preDownloadNum: Int = 10,
-    val syncBookProgressPlus: Boolean = false,
     val horizontal: Boolean = true,
     val autoPageSpeed: Int = 3,
     val grayEnabled: Boolean = false,
@@ -162,7 +159,7 @@ data class MangaReaderConfig(
  *
  * 不下沉部分 (留 app 端薄壳):
  * - initData(intent: Intent) 的 Intent 解包 (Android 特有)
- * - syncBookProgress (非 plus 路径, 云端新进度自动应用) / autoChangeSource (BaseReadViewModel 基类)
+ * - autoChangeSource (BaseReadViewModel 基类)
  * - onSourceChanged/applyProgress 回调 (BaseReadViewModel 模板方法)
  *
  * @param scope 协程作用域, actual 平台注入 (Android=viewModelScope / 桌面=应用主作用域)
@@ -250,8 +247,7 @@ class MangaReaderViewModelShared(
     private val simulatedChapterSize: Int
         get() = _book.value?.takeIf { it.readSimulating() }?.simulatedTotalChapterNum()
             ?: chapterSize
-    var chapterChanged = false
-        private set
+
     private var prevMangaChapter: MangaChapter? = null
     private var curMangaChapter: MangaChapter? = null
     private var nextMangaChapter: MangaChapter? = null
@@ -301,6 +297,8 @@ class MangaReaderViewModelShared(
         _loadState.value = ChapterLoadState.Loading
         // 旧内容不再是已生效内容
         publishedContentKey = null
+        lastShownChapterUrl = null
+        _progressConflict.value = null
         staleProgressChapterUrl = null
         staleProgressGeneration = -1
         activeChapterUrl = null
@@ -453,7 +451,10 @@ class MangaReaderViewModelShared(
     }
 
     /** 已触发过云进度拉取的 bookUrl：每本书打开只拉一次 (原版 initManga 仅入口同步一次)。 */
-    private var cloudSyncedBookUrl: String? = null
+    private var cloudProgressJob: Job? = null
+    private val _progressConflict = MutableStateFlow<BookProgress?>(null)
+    val progressConflict = _progressConflict.asStateFlow()
+    private var lastShownChapterUrl: String? = null
     val hasNextChapter: Boolean get() = _durChapterIndex.value < simulatedChapterSize - 1
     // endregion
 
@@ -465,7 +466,7 @@ class MangaReaderViewModelShared(
      *
      * app 端从 Intent 解包 chapterChanged/chapterIndex/chapterPos, shared 版本改为
      * 参数注入 (actual 平台薄壳解包 Intent 后调用本方法)。book 取自路由引用 [book],
-     * 在架且来自搜索/发现列表时由装载入口并回库里那本。chapterChanged 由目录选章提交结果推导。
+     * 在架且来自搜索/发现列表时由装载入口并回库里那本。
      *
      * @param book 路由持有的书籍引用 (来源信息保留在 [BookRef] 里, 供装载入口做来源对账)
      * @param overrideIndex 覆盖章节索引, -1 表示不覆盖 (对应 intent.getIntExtra("chapterIndex", -1))
@@ -543,21 +544,6 @@ class MangaReaderViewModelShared(
         // 目录选章进度提交: 旧内容退休与旧快照落库完成后、新内容装载前——owner 门禁
         // 临界段 (退休旧采样+await 两列 PATCH, 失败同门禁内恢复旧采样), 发布既有错误并
         // 终止本请求, 不调 success —— 选择留在请求载荷待重试
-        // 云同步跳过判据: 取“点击前真实旧章”。新页无共享运行态, 同书类型互斥且同类页
-        // 复用, 此时库进度即真实旧进度; 复用页取共享当前章 (比库更实时); 换书一律视为异章。
-        // 退出时落库为异步一次本地写, 正常操作间隔远大于该窗口。
-        // 仅在目录选章请求上取旧章 (普通新页/恢复无需该判据, 不查库)。
-        var tocChapterChanged = false
-        if (request.tocCommit) {
-            val previousDurIndex = when {
-                previousIdentity == null -> withContext(IoDispatcher) {
-                    AppDbProviders.get().bookDao.getBook(incoming.bookUrl)?.durChapterIndex
-                }
-                previousIdentity.bookUrl == requestContentKey.bookUrl -> _durChapterIndex.value
-                else -> null
-            }
-            tocChapterChanged = previousDurIndex == null || request.overrideIndex != previousDurIndex
-        }
         if (request.tocCommit) {
             when (val committed = commitTocSelection(
                 incoming.bookUrl,
@@ -573,11 +559,9 @@ class MangaReaderViewModelShared(
                     }
                     return
                 }
-                is SelectionCommitResult.SameChapter -> tocChapterChanged = false
-                SelectionCommitResult.Committed -> {}
+                is SelectionCommitResult.SameChapter, SelectionCommitResult.Committed -> {}
             }
         }
-        this@MangaReaderViewModelShared.chapterChanged = tocChapterChanged
         // 3) Main 卸旧 A (纯内存) — 在任何 B 网络/DB 读取之前
         if (isContentSwitch) {
             withContext(mainDispatcher) {
@@ -625,7 +609,7 @@ class MangaReaderViewModelShared(
                     prepared.book.durChapterPos = request.overridePos
                 }
 
-                initManga(prepared.book, isSameBook)
+                initManga(prepared.book, isSameBook, request.overrideIndex >= 0)
                 true
             }
             if (accepted) request.success()
@@ -693,7 +677,7 @@ class MangaReaderViewModelShared(
                 if (mapped != null) ChapterPositionAt(mapped.index, durChapterPos.value) else null
             }
         },
-        write = { AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos) },
+        write = { AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos, systemCurrentTimeMillis()) },
         onCommittedLocked = {
             // 登记目标章旧地址为 stale: 旧装载任务的迟到发布经 acceptPublishedChapterLocked 拦截
             val staleUrl = _chapterList.value.getOrNull(index)?.url
@@ -724,15 +708,8 @@ class MangaReaderViewModelShared(
      * 交接快照落库后的云端收尾: 独立 scope, 不进入新书装载等待 (时机与次数同原交接)。
      */
     private fun uploadHandoffProgress(snapshot: ChapterProgressSnapshot) {
-        progressSyncScope.launch {
-            postEvent(EventBus.UP_BOOKSHELF, snapshot.book.bookUrl)
-            if (snapshot.book.isNotShelf) return@launch
-            if (config.syncBookProgressPlus) {
-                AppWebDavShared.syncProgress(book = snapshot.book, manual = false)
-            } else {
-                uploadProgressAwait(snapshot.book.bookUrl)
-            }
-        }
+        if (snapshot.book.isNotShelf) return
+        progressSyncScope.launch { ChapterProgressStore.uploadSaved(snapshot.book.bookUrl) }
     }
 
     /** 书源变更回调 (对应 app 端 BaseReadViewModel.onBookSourceChanged), 子类可扩展。 */
@@ -792,22 +769,19 @@ class MangaReaderViewModelShared(
      * 调用 [initMangaData] 同步状态, 然后根据 isSameBook 决定首次加载或刷新,
      * 最后处理章节跳转 / 进度同步 / 自动换源 (后者留 app 端薄壳)。
      */
-    private suspend fun initManga(book: Book, isSameBook: Boolean) {
+    private suspend fun initManga(book: Book, isSameBook: Boolean, explicitLocation: Boolean) {
         initMangaData(book, isDiffBook = !isSameBook)
         // 开始加载内容
         if (!isSameBook) loadContent()
         else loadOrUpContent()
 
-        if (chapterChanged) {
-            // 有章节跳转不同步阅读进度
-            chapterChanged = false
-        } else if (!book.isNotShelf) {
-            // 进度同步 (对照 app 端 initManga: syncBookProgressPlus → syncProgress 三路比对 + 确认框;
-            // 非 plus 路径的 syncBookProgress 自动应用仍留 app 端薄壳)
-            if (cloudSyncedBookUrl != book.bookUrl) {
-                cloudSyncedBookUrl = book.bookUrl
-                pullCloudProgress(book)
+        if (explicitLocation) {
+            contentScope.launch {
+                mangaContent.first { it?.curFinish == true }
+                if (_book.value === book) saveAndUploadProgress()
             }
+        } else {
+            pullCloudProgress(book)
         }
         // 自动换源留 app 端薄壳 (autoChangeSource 依赖 BaseReadViewModel)
     }
@@ -1352,9 +1326,13 @@ class MangaReaderViewModelShared(
         }
     }
 
-    /** 进入活跃期 (对照 app 端 ReadMangaActivity.onResume): 开始阅读计时。 */
+    private var hasEntered = false
+
+    /** 首次同步由开书入口处理，之后每次回前台查云端。 */
     fun onEnter() {
         ReadTimeRecorder.start(ReadTimeRecorder.Source.MANGA, _book.value?.name ?: "")
+        if (hasEntered) takeProgressSnapshot()?.let { pullCloudProgress(it.book) }
+        hasEntered = true
     }
 
     /**
@@ -1372,67 +1350,65 @@ class MangaReaderViewModelShared(
             snapshot.chapter?.let { _durChapter.value = it }
             progressSyncScope.launch {
                 saveReadAwait(snapshot)
-                // 通知书架刷新: 落库后 books 表 durChapterTime 已更新,
-                // UP_BOOKSHELF 让书架重查 (双保险; Room 灰发推送实证正常, 见 Book.kt equals 定案)
-                // (对齐阅读器 uploadProgress 行为, 回归 2026-08)。
-                postEvent(EventBus.UP_BOOKSHELF, snapshot.book.bookUrl)
-                // 原版 onPause: syncBookProgressPlus → syncProgress() 三路比对 (云端较新则不上传,
-                // 避免旧进度覆盖云端); 未开启 → 无条件上传
-                if (config.syncBookProgressPlus) {
-                    syncProgressOnLeave(snapshot.book)
-                } else {
-                    uploadProgressAwait(snapshot.book.bookUrl)
-                }
+                ChapterProgressStore.uploadSaved(snapshot.book.bookUrl)
             }
         }
         cancelPreDownloadTask()
     }
 
-    /**
-     * 退出阅读时的云进度比对 (原版 ReadMangaActivity.onPause 的 syncProgress() 无 newProgressAction):
-     * 云端无进度或本地较新 → 上传; 云端较新/相等 → 不上传。
-     */
-    private suspend fun syncProgressOnLeave(book: Book) {
-        AppWebDavShared.syncProgress(
-            book = book,
-            manual = false,
-        )
+    private fun saveAndUploadProgress() {
+        val snapshot = takeProgressSnapshot() ?: return
+        progressSyncScope.launch {
+            saveReadAwait(snapshot)
+            if (!snapshot.book.isNotShelf) ChapterProgressStore.uploadSaved(snapshot.book.bookUrl)
+        }
     }
 
-    /**
-     * 拉云进度三路比对 (实现已收敛至 [ChapterProgressStore.pullCloud], 四模式共用):
-     * 云端较新 → 发 [ReadBookEvents.newProgressConfirm] 确认事件, UI 弹窗后由
-     * [confirmSyncProgress] / [dismissSyncProgress] 收尾。
-     */
     private fun pullCloudProgress(book: Book) {
-        // 入场云拉取跟当前书子树: 换书即取消, 旧书云结果不得弹到新书上
-        ChapterProgressStore.pullCloud(
-            scope = contentScope,
-            book = book,
-            enabled = config.syncBookProgressPlus,
-            onNewProgress = { ReadBookEvents.postConfirmNewProgress(it) },
-        )
+        cloudProgressJob?.cancel()
+        if (book.isNotShelf || !AppConfigProviders.get().syncBookProgress) return
+        cloudProgressJob = contentScope.launch {
+            mangaContent.first { it?.curFinish == true }
+            if (_book.value !== book) return@launch
+            AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
+                val snapshot = takeProgressSnapshot()
+                if (snapshot?.book === book && cloud.belongsTo(book)) {
+                    val local = BookProgress(book).copy(
+                        durChapterIndex = snapshot.durChapterIndex,
+                        durChapterPos = snapshot.durChapterPos,
+                    )
+                    if (cloud.isNewerReadingProgressThan(local)) _progressConflict.value = cloud
+                }
+            })
+        }
     }
 
-    /**
-     * 用户确认同步云端进度 (原版 ReadMangaActivity.sureNewProgress okButton → viewModel.setProgress)：
-     * 清事件 replay 缓存后按云端进度跳转。
-     *
-     * @return 同 [setProgress]: false 表示进度被守卫拒绝, 调用方不得发定位请求
-     */
     fun confirmSyncProgress(progress: BookProgress): Boolean {
-        ReadBookEvents.clearNewProgressConfirm()
-        return setProgress(progress)
+        val book = _book.value ?: return false
+        if (_progressConflict.value != progress || !progress.belongsTo(book)) return false
+        dismissSyncProgress()
+        lastShownChapterUrl = null
+        if (!setProgress(progress)) return false
+        contentScope.launch {
+            mangaContent.first { it?.curFinish == true && takeProgressSnapshot()?.durChapterIndex == progress.durChapterIndex }
+            val snapshot = takeProgressSnapshot() ?: return@launch
+            if (snapshot.book === book && snapshot.durChapterIndex == progress.durChapterIndex) {
+                ChapterProgressStore.save(snapshot, progress.durChapterTime)
+            }
+        }
+        return true
     }
 
-    /** 用户取消同步云端进度：仅清事件 replay 缓存，避免 UI 重建时重复弹窗。 */
+    fun keepLocalProgress(progress: BookProgress) {
+        val snapshot = takeProgressSnapshot() ?: return
+        if (_progressConflict.value != progress || !progress.belongsTo(snapshot.book)) return
+        dismissSyncProgress()
+        progressSyncScope.launch { ChapterProgressStore.keepLocal(snapshot, progress) }
+    }
+
     fun dismissSyncProgress() {
-        ReadBookEvents.clearNewProgressConfirm()
-    }
-
-    /** 上传进度 (实现已收敛至 [ChapterProgressStore.uploadAwait], 四模式共用)。 */
-    private suspend fun uploadProgressAwait(bookUrl: String) {
-        ChapterProgressStore.uploadAwait(bookUrl)
+        cloudProgressJob?.cancel()
+        _progressConflict.value = null
     }
 
     /**
@@ -1597,16 +1573,17 @@ class MangaReaderViewModelShared(
      * @return true = 进度已被接受; false = 章号越界或位置未变, 调用方不得据此发定位请求
      */
     fun setProgress(progress: BookProgress): Boolean {
+        val position = progress.chapterPositionForReading()
         if (progress.durChapterIndex in 0 until chapterSize &&
             (_durChapterIndex.value != progress.durChapterIndex ||
-                _durChapterPos.value != progress.durChapterPos)
+                _durChapterPos.value != position)
         ) {
             _loadState.value = ChapterLoadState.Loading
             if (progress.durChapterIndex == _durChapterIndex.value) {
                 progressWriteGate.withStateBlocking {
                     // 云进度确认接管阅读位置: 位置确实变化才走到这里, 同段失权在飞 TOC
                     tocRequestGeneration = null
-                    _durChapterPos.value = progress.durChapterPos
+                    _durChapterPos.value = position
                 }
                 upContent()
             } else {
@@ -1615,11 +1592,10 @@ class MangaReaderViewModelShared(
                     tocRequestGeneration = null
                     _durChapterIndex.value = progress.durChapterIndex
                     activeChapterUrl = null
-                    _durChapterPos.value = progress.durChapterPos
+                    _durChapterPos.value = position
                 }
                 loadContent()
             }
-            saveRead()
             return true
         }
         return false
@@ -1820,6 +1796,12 @@ class MangaReaderViewModelShared(
         // 对照原版 ReadMangaActivity.upContent: 仅当前章加载完成 (curFinish) 才收起整页
         // loading; 无条件收起会在当前章未就绪时提前暴露空白列表
         // (如 setProgress 同章刷新时 cur 尚未加载完成)
-        if (content.curFinish) _loadState.value = ChapterLoadState.Idle
+        if (content.curFinish) {
+            _loadState.value = ChapterLoadState.Idle
+            val chapterUrl = activeChapterUrl
+            val previous = lastShownChapterUrl
+            lastShownChapterUrl = chapterUrl
+            if (previous != null && chapterUrl != null && previous != chapterUrl) saveAndUploadProgress()
+        }
     }
 }

@@ -35,6 +35,7 @@ import io.legado.app.model.chapter.resolveChapter
 import io.legado.app.ui.root.BookContentKey
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.postEvent
+import io.legado.app.utils.systemCurrentTimeMillis
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -191,13 +192,13 @@ object AudioPlayShared {
      */
     fun onSessionReady(request: AudioPlayRequest) {
         if (progressWriteRetired) return
-        progressWriteGate.withStateBlocking {
+        val chapterSelected = progressWriteGate.withStateBlocking {
         val key = request.bookKey ?: request.book?.let { BookContentKey(it.bookUrl, it.origin) }
-        if (key != null && acceptedBookKey != key) return@withStateBlocking
+        if (key != null && acceptedBookKey != key) return@withStateBlocking false
         // 目录选章提交中/等待定位: 旧 attempt 的章址不等当前选定地址必须拒绝,
         // 不能在 gate 释放间隙把旧章重新发布为活动章
         if (pendingChapterSelectionUrl != null && request.chapterUrl != pendingChapterSelectionUrl) {
-            return@withStateBlocking
+            return@withStateBlocking false
         }
         readyBookKey = key
         readyAttempt = request.id
@@ -218,7 +219,9 @@ object AudioPlayShared {
                 pendingChapterSelectionUrl = null
             }
         }
+        selectedUrl != null
         }
+        if (chapterSelected) saveRead()
     }
 
     /** 最新目录选章请求的交接代次 (fresh 固定槽消费才设置; 页内选章/直投/换书作废)。 */
@@ -258,14 +261,14 @@ object AudioPlayShared {
         },
         write = {
             if (isNewContent) {
-                AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos)
+                AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos, systemCurrentTimeMillis())
             } else {
                 if (index !in 0..<simulatedChapterSize) {
                     throw IllegalStateException("目录选章超出可播范围")
                 }
                 val target = playableIndex(index, step = 1)
                     ?: throw IllegalStateException("目录选章无可播目标")
-                AppDbProviders.get().bookDao.upDurChapter(bookUrl, target, pos)
+                AppDbProviders.get().bookDao.upDurChapter(bookUrl, target, pos, systemCurrentTimeMillis())
             }
         },
         onCommittedLocked = {
@@ -846,6 +849,7 @@ object AudioPlayShared {
             skipTo(progress.durChapterIndex, progress.durChapterPos)
         } else {
             adjustProgress(progress.durChapterPos)
+            saveRead()
         }
     }
 
@@ -993,7 +997,10 @@ object AudioPlayShared {
 
     fun saveRead() {
         val snapshot = progressSnapshot() ?: return
-        saveReadScope.launch { saveReadSnapshot(snapshot) }
+        saveReadScope.launch {
+            saveReadSnapshot(snapshot)
+            if (!snapshot.book.isNotShelf) ChapterProgressStore.uploadSaved(snapshot.book.bookUrl)
+        }
     }
 
     /** 音频进度保存作用域: 进程级, 归音频会话寿命 (换书只换书籍任务, 不换它)。 */
