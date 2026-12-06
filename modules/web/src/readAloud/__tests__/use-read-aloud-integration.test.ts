@@ -562,4 +562,45 @@ describe('useReadAloud + bookStore progress ownership integration', () => {
     expect(fakeMediaSession.metadata).toBeNull()
     expect(handlers.get('play')).toBeNull()
   })
+
+  it('keeps committed conflict jump cursor and base when ReadAloud TTS fails to start (R2-04)', async () => {
+    const load = vi.fn(async (index: number) => makeLoadedChapter(index, ['段落内容。']))
+    const { ra, net, store, save, scope } = setupPlayback(load)
+    try {
+      await ra.playFromCurrentPosition()
+      expect(store.progressOwner).toBe('readAloud')
+
+      const remoteConflict = {
+        name: '测试书',
+        author: '',
+        durChapterIndex: 1,
+        durChapterPos: 7,
+        durChapterTime: 900,
+        durChapterTitle: '第二章',
+      }
+      store.progressSessions[JSON.stringify(['测试书', ''])].conflict = remoteConflict
+      // 1. 先停旧朗读但不回写旧位置，再以正文成功作为提交点提交游标与基准
+      await ra.stop(false)
+      expect(save).not.toHaveBeenCalled()
+      expect(store.progressOwner).toBe('scroll')
+
+      store.acceptProgressConflict(remoteConflict, 1)
+      expect(store.progressConflict).toBeUndefined()
+      expect(store.readingBook.chapterIndex).toBe(1)
+      expect(store.readingBook.chapterPos).toBe(7)
+      expect(store.progressSessions[JSON.stringify(['测试书', ''])].base).toBe(900)
+
+      // 2. 启动目标章 TTS 失败，只进入 error 提示态，不得回滚已定位的章节与游标
+      vi.spyOn(net, 'play').mockImplementationOnce(async (_seg, _opts, generation) => {
+        net.emit('error', { generation, error: { code: 'TTS_FAILED', message: 'TTS failed', retryable: false } })
+      })
+      await ra.playFromCurrentPosition(1, 7)
+      expect(ra.status.value).toBe('error')
+      expect(store.readingBook.chapterIndex).toBe(1)
+      expect(store.readingBook.chapterPos).toBe(7)
+      expect(store.progressSessions[JSON.stringify(['测试书', ''])].base).toBe(900)
+    } finally {
+      scope.stop()
+    }
+  })
 })

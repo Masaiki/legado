@@ -108,6 +108,13 @@ object BookControllerImageProviderImpl : ImageControllerProvider {
             this.bookSource = runBlocking { appDb.bookSourceDao.getBookSource(book.origin) }
         }
         this.bookUrl = bookUrl
+        return getImg(book, bookSource, src, width)
+    }
+
+    override fun getImg(book: Book, bookSource: BookSource?, src: String, width: Int): ByteArray? {
+        this.book = book
+        this.bookSource = bookSource
+        this.bookUrl = book.bookUrl
         val bitmap = runBlocking {
             ImageProvider.cacheImage(book, src, bookSource)
             ImageProvider.getImage(book, src, width)

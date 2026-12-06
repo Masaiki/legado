@@ -19,11 +19,12 @@ function createToastEl(type: string): HTMLElement {
 }
 
 function dismissToast() {
-  if (_toastEl) {
-    _toastEl.classList.add('web-toast--leaving')
+  const el = _toastEl
+  _toastEl = null
+  if (el) {
+    el.classList.add('web-toast--leaving')
     setTimeout(() => {
-      _toastEl?.remove()
-      _toastEl = null
+      el.remove()
     }, 200)
   }
   clearTimeout(_toastTimer)
@@ -85,6 +86,7 @@ interface ConfirmOptions {
   confirmButtonText?: string
   cancelButtonText?: string
   closeOnHashChange?: boolean
+  closeOnClickModal?: boolean
 }
 
 function showConfirm(options: ConfirmOptions): Promise<'confirm' | 'cancel'> {
@@ -97,14 +99,18 @@ function showConfirm(options: ConfirmOptions): Promise<'confirm' | 'cancel'> {
     box.innerHTML = `
       <div class="web-confirm-header">
         <span class="web-confirm-icon web-confirm-icon--${options.type || 'info'}">${options.type === 'error' ? '✕' : options.type === 'warning' ? '!' : 'i'}</span>
-        <span>${options.title || '提示'}</span>
+        <span class="web-confirm-title"></span>
       </div>
-      <div class="web-confirm-body">${options.message}</div>
+      <div class="web-confirm-body"></div>
       <div class="web-confirm-footer">
-        <button class="web-btn web-btn--cancel">${options.cancelButtonText || '取消'}</button>
-        <button class="web-btn web-btn--primary">${options.confirmButtonText || '确定'}</button>
+        <button class="web-btn web-btn--cancel"></button>
+        <button class="web-btn web-btn--primary"></button>
       </div>
     `
+    box.querySelector('.web-confirm-title')!.textContent = options.title || '提示'
+    box.querySelector('.web-confirm-body')!.textContent = options.message
+    box.querySelector('.web-btn--cancel')!.textContent = options.cancelButtonText || '取消'
+    box.querySelector('.web-btn--primary')!.textContent = options.confirmButtonText || '确定'
 
     overlay.appendChild(box)
     document.body.appendChild(overlay)
@@ -112,7 +118,7 @@ function showConfirm(options: ConfirmOptions): Promise<'confirm' | 'cancel'> {
     const hashHandler = () => {
       if (options.closeOnHashChange !== false) {
         cleanup()
-        reject('cancel')
+        reject('dismiss')
       }
     }
 
@@ -126,9 +132,9 @@ function showConfirm(options: ConfirmOptions): Promise<'confirm' | 'cancel'> {
     }
 
     overlay.addEventListener('click', e => {
-      if (e.target === overlay) {
+      if (e.target === overlay && options.closeOnClickModal !== false) {
         cleanup()
-        reject('cancel')
+        reject('dismiss')
       }
     })
 

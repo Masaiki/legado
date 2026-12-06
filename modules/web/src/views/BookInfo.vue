@@ -366,12 +366,23 @@ const tagList = computed<BookTagItem[]>(() => {
     .filter(item => Boolean(item.title))
 })
 
-// 是否在书架
+// 是否在书架（仅按 bookUrl 精确判定，同名异源按临时书处理）
 const inBookshelf = computed(() => {
   if (!book.value) return false
-  return store.shelf.some(
-    b => b.bookUrl === book.value?.bookUrl || (b.name === book.value?.name && b.author === book.value?.author),
-  )
+  const targetUrl = book.value.bookUrl
+  return store.shelf.some(b => b.bookUrl === targetUrl) ||
+    (store.shelfGroupCache['all']?.some(b => b.bookUrl === targetUrl) ?? false)
+})
+
+// 书架是否已存在同名同作者但不同书源的书
+const hasSameNameDifferentSource = computed(() => {
+  if (!book.value || inBookshelf.value) return false
+  const targetUrl = book.value.bookUrl
+  const targetName = book.value.name
+  const targetAuthor = book.value.author ?? ''
+  const matches = (b: Book) =>
+    b.bookUrl !== targetUrl && b.name === targetName && (b.author ?? '') === targetAuthor
+  return store.shelf.some(matches) || (store.shelfGroupCache['all']?.some(matches) ?? false)
 })
 
 // 返回上一页
@@ -387,6 +398,7 @@ const goBack = () => {
 const loadCatalog = async (forceRefresh = false) => {
   if (!book.value?.bookUrl) return
   loadingCatalog.value = true
+  const targetUrl = book.value.bookUrl
   const origin = ('origin' in book.value ? book.value.origin : '') || ''
   try {
     const catalogBook = { ...book.value, origin }
@@ -394,11 +406,12 @@ const loadCatalog = async (forceRefresh = false) => {
       ? API.refreshToc(catalogBook)
       : API.getChapterList(catalogBook))
     const { isSuccess, data, errorMsg } = resp.data
+    if (book.value?.bookUrl !== targetUrl) return
     if (isSuccess && Array.isArray(data)) {
       catalog.value = data
       const oldIdentity = store.catalogIdentity
       store.catalog = data
-      store.catalogIdentity = `${book.value.bookUrl}\u0000${origin}`
+      store.catalogIdentity = `${targetUrl}\u0000${origin}`
       if (oldIdentity !== store.catalogIdentity) store.catalogGeneration++
     } else {
       toast.error(errorMsg || '加载目录失败')
@@ -416,25 +429,29 @@ const refreshBookInfo = async () => {
   if (!book.value?.bookUrl || isRefreshing.value) return
   isRefreshing.value = true
   toast.info('正在刷新书籍与目录...')
+  const targetUrl = book.value.bookUrl
   try {
     const origin = ('origin' in book.value ? book.value.origin : '') || ''
     // 1. 调用后端 refreshToc 接口: 重新回源抓取目录并落库更新书籍最新章节
     const resp = await API.refreshToc({ ...book.value, origin })
     const { isSuccess, data, errorMsg } = resp.data
+    if (book.value?.bookUrl !== targetUrl) return
     if (isSuccess && Array.isArray(data)) {
       catalog.value = data
       const oldIdentity = store.catalogIdentity
       store.catalog = data
-      store.catalogIdentity = `${book.value.bookUrl}\u0000${origin}`
+      store.catalogIdentity = `${targetUrl}\u0000${origin}`
       if (oldIdentity !== store.catalogIdentity) store.catalogGeneration++
 
       // 2. 若在书架，重新同步最新的书架数据 (更新最新章节名称 latestChapterTitle、章节数等)
       if (inBookshelf.value) {
-        await store.loadBookShelf(store.currentGroupId, true)
-        const updated = store.shelf.find(b => b.bookUrl === book.value?.bookUrl)
+        const updated = await store.fetchShelfBook(book.value.bookUrl)
+        if (store.currentGroupId !== undefined) {
+          await store.loadBookShelf(store.currentGroupId, true)
+        }
         if (updated) {
           book.value = { ...book.value, ...updated }
-          store.detailBook = book.value
+          store.setDetailBook(book.value)
         }
       } else if (data.length > 0) {
         // 在线临时书籍：根据最新目录末尾更新总章节数与最新章节
@@ -526,19 +543,33 @@ const toggleShelf = async () => {
   isOperatingShelf.value = true
   try {
     if (inBookshelf.value) {
-      const resp = await API.deleteBook(book.value as BaseBook)
+      const targetBook = book.value
+      const resp = await API.deleteBook(targetBook as BaseBook)
       if (!resp.data.isSuccess) throw new Error(resp.data.errorMsg || '移出书架失败')
+      store.removeShelfBook(targetBook.bookUrl, targetBook.name, targetBook.author)
       toast.success('已从书架移出')
-      store.loadBookShelf(store.currentGroupId, true)
+      store.clearShelfCache()
+      await store.loadBookShelf(store.currentGroupId, true)
       goBack()
     } else {
-      const resp = await API.saveBook(book.value as BaseBook)
+      const targetBook = book.value
+      const resp = await API.saveBook(targetBook as BaseBook)
       if (!resp.data.isSuccess) throw new Error(resp.data.errorMsg || '放入书架失败')
+      // R2-10: 入架成功后直接更新成员状态，避免单行 getBookshelf 返回时按钮仍停留在「放入书架」
+      store.upsertShelfBook(targetBook as Book)
       toast.success('已放入书架')
-      await store.loadBookShelf(store.currentGroupId, true)
+      const savedBook = await store.fetchShelfBook(targetBook.bookUrl)
+      if (store.currentGroupId !== undefined) {
+        await store.loadBookShelf(store.currentGroupId, true)
+      }
+      if (savedBook && book.value?.bookUrl === targetBook.bookUrl) {
+        store.upsertShelfBook(savedBook)
+        book.value = { ...book.value, ...savedBook }
+        store.setDetailBook(book.value)
+      }
     }
-  } catch (e) {
-    toast.error('操作失败')
+  } catch (e: any) {
+    toast.error(e?.message || '操作失败')
   } finally {
     isOperatingShelf.value = false
   }
@@ -554,23 +585,42 @@ const onSelectChapter = (idx: number) => {
 const startReading = async (targetIndex?: number) => {
   if (!book.value) return
 
-  // 自动将在线未入架的书放入书架，对齐 Legado 原生逻辑
+  // 自动将在线未入架的书放入书架，对齐 Legado 原生逻辑；同名异源书按临时书打开
   let nowInShelf = inBookshelf.value
-  if (!nowInShelf) {
+  if (!nowInShelf && !hasSameNameDifferentSource.value) {
     try {
-      const resp = await API.saveBook(book.value as BaseBook)
+      const targetBook = book.value
+      const resp = await API.saveBook(targetBook as BaseBook)
       if (!resp.data.isSuccess) throw new Error(resp.data.errorMsg || '放入书架失败')
-      await store.loadBookShelf(store.currentGroupId, true)
+      store.upsertShelfBook(targetBook as Book)
+      const savedBook = await store.fetchShelfBook(targetBook.bookUrl)
+      if (store.currentGroupId !== undefined) {
+        await store.loadBookShelf(store.currentGroupId, true)
+      }
+      if (savedBook && book.value?.bookUrl === targetBook.bookUrl) {
+        store.upsertShelfBook(savedBook)
+        book.value = { ...book.value, ...savedBook }
+        store.setDetailBook(book.value)
+      }
       nowInShelf = true
     } catch (e) {
       nowInShelf = false
       console.warn('[BookInfo] 自动加入书架失败:', e)
     }
+  } else if (nowInShelf) {
+    const latestBook = await store.fetchShelfBook(book.value.bookUrl)
+    if (latestBook) {
+      book.value = { ...book.value, ...latestBook }
+      store.setDetailBook(book.value)
+    }
   }
 
-  const index = targetIndex ?? durChapterIndex.value
-  const serverIndex = targetIndex === undefined ? index : (catalog.value[index]?.index ?? index)
-  const pos = serverIndex === durChapterIndex.value ? ((book.value as Book).durChapterPos || 0) : 0
+  const confirmedServerIndex = durChapterIndex.value
+  const mappedCatalogIndex = catalog.value.findIndex(
+    (chapter, idx) => (chapter.index ?? idx) === confirmedServerIndex,
+  )
+  const confirmedArrayIndex = mappedCatalogIndex >= 0 ? mappedCatalogIndex : 0
+  const confirmedPos = (book.value as Book).durChapterPos || 0
 
   const origin = ('origin' in book.value ? book.value.origin : '') || ''
   const bookType = ('type' in book.value ? book.value.type : 0) || 0
@@ -580,11 +630,17 @@ const startReading = async (targetIndex?: number) => {
   sessionStorage.setItem('bookName', book.value.name)
   // 服务端 JSON 省略默认值，无作者书没有 author 字段；不能存成字符串 "undefined"
   sessionStorage.setItem('bookAuthor', book.value.author ?? '')
-  sessionStorage.setItem('chapterIndex', String(index))
+  sessionStorage.setItem('chapterIndex', String(confirmedArrayIndex))
+  sessionStorage.setItem('serverChapterIndex', String(confirmedServerIndex))
   sessionStorage.setItem('baseDurChapterTime', String((book.value as Book).durChapterTime ?? 0))
-  if (targetIndex === undefined) sessionStorage.setItem('serverChapterIndex', String(index))
-  else sessionStorage.removeItem('serverChapterIndex')
-  sessionStorage.setItem('chapterPos', String(pos))
+  if (targetIndex === undefined) {
+    sessionStorage.removeItem('explicitChapterTarget')
+    sessionStorage.removeItem('targetChapterIndex')
+  } else {
+    sessionStorage.setItem('explicitChapterTarget', '1')
+    sessionStorage.setItem('targetChapterIndex', String(targetIndex))
+  }
+  sessionStorage.setItem('chapterPos', String(confirmedPos))
   sessionStorage.setItem('isSeachBook', String(!nowInShelf))
   sessionStorage.setItem('bookOrigin', origin)
   sessionStorage.setItem('bookType', String(bookType))
@@ -592,8 +648,8 @@ const startReading = async (targetIndex?: number) => {
 
   store.readingBook = {
     ...book.value,
-    chapterIndex: index,
-    chapterPos: pos,
+    chapterIndex: confirmedArrayIndex,
+    chapterPos: confirmedPos,
     isSeachBook: !nowInShelf,
     coverUrl: cover,
     origin,
@@ -608,7 +664,15 @@ const startReading = async (targetIndex?: number) => {
 onMounted(() => {
   initBook()
   if (book.value) {
+    const targetUrl = book.value.bookUrl
+    // 目录拉取与最新书架行同步并行发起，避免书架请求慢阻塞目录展示
     loadCatalog()
+    void store.fetchShelfBook(targetUrl).then(latest => {
+      if (latest && book.value?.bookUrl === targetUrl) {
+        book.value = { ...book.value, ...latest }
+        store.setDetailBook(book.value)
+      }
+    })
   } else {
     toast.error('未找到书籍信息')
     goBack()

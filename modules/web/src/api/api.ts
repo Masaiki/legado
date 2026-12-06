@@ -47,8 +47,10 @@ const saveReadConfig = (config: webReadConfig) =>
   ajax.post<LeagdoApiResponse<unknown>>('saveReadConfig', config)
 
 export type GuardedBookProgress = BookProgress & {
+  bookUrl?: string
   baseDurChapterTime: number
   writeMode: 'auto' | 'force'
+  confirmedAgainst?: number
 }
 
 export type SaveBookProgressResult = {
@@ -58,7 +60,7 @@ export type SaveBookProgressResult = {
 }
 
 const saveBookProgress = (bookProgress: GuardedBookProgress, keepalive = false) =>
-  ajax.post<LeagdoApiResponse<SaveBookProgressResult | ''>>('saveBookProgress', bookProgress, { keepalive })
+  ajax.post<LeagdoApiResponse<SaveBookProgressResult | ''>>('saveBookProgress', bookProgress, { keepalive, timeout: 8000 })
 
 // 不用 navigator.sendBeacon：iOS Safari 的 beacon 不带已缓存的 Basic Auth（测试网关实测全部 401）。
 // pagehide 的兜底走 keepalive fetch，保留同源凭据，不等待结果。
@@ -74,9 +76,12 @@ const saveBookProgressWithBeacon = (bookProgress: GuardedBookProgress) => {
 
 const getGroups = () => ajax.get<LeagdoApiResponse<BookGroup[]>>('getGroups')
 
-const getBookShelf = (groupId?: number | string) => {
-  const url = groupId !== undefined ? `getBookshelf?groupId=${groupId}` : 'getBookshelf'
-  return ajax.get<LeagdoApiResponse<Book[]>>(url)
+const getBookShelf = (groupId?: number | string, bookUrl?: string, timeout?: number) => {
+  const params = new URLSearchParams()
+  if (groupId !== undefined) params.set('groupId', String(groupId))
+  if (bookUrl) params.set('bookUrl', bookUrl)
+  const qs = params.toString()
+  return ajax.get<LeagdoApiResponse<Book[]>>(qs ? `getBookshelf?${qs}` : 'getBookshelf', timeout ? { timeout } : undefined)
 }
 
 export type CatalogBookMetadata = Pick<BaseBook, 'bookUrl' | 'name' | 'author'> & {
