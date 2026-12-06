@@ -158,4 +158,136 @@ describe('bookStore 进度保存与 beacon', () => {
     expect(save).toHaveBeenCalledTimes(1)
     expect(store.progressSessions[JSON.stringify(['N', 'A'])].conflict).toEqual(foreign)
   })
+
+  it('选择「留在这里」后以 writeMode=force 写入并清除冲突，后续可继续自动保存', async () => {
+    const store = setup()
+    store.recordReadingProgress(0, 30)
+    const foreign: BookProgress = {
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 5, durChapterTitle: '第二章', durChapterTime: 500,
+    }
+    const save = vi.spyOn(API, 'saveBookProgress')
+      .mockResolvedValueOnce({ data: { isSuccess: true, data: { status: 'conflict', progress: foreign } } } as never)
+      .mockImplementation(async body => okResponse(body as BookProgress) as never)
+
+    await store.saveBookProgress()
+    expect(store.progressConflict).toEqual(foreign)
+
+    await store.keepProgressConflict(foreign)
+    expect(store.progressConflict).toBeUndefined()
+    const forceCall = save.mock.calls[1][0] as SaveBody
+    expect(forceCall.writeMode).toBe('force')
+    expect(forceCall.durChapterIndex).toBe(0)
+    expect(forceCall.durChapterPos).toBe(30)
+    expect(forceCall.durChapterTime).toBeGreaterThan(foreign.durChapterTime)
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])].base).toBe(forceCall.durChapterTime)
+
+    store.recordReadingProgress(0, 60)
+    await store.saveBookProgress()
+    expect(save).toHaveBeenCalledTimes(3)
+    const nextCall = save.mock.calls[2][0] as SaveBody
+    expect(nextCall.writeMode).toBe('auto')
+    expect(nextCall.baseDurChapterTime).toBe(forceCall.durChapterTime)
+    expect(nextCall.durChapterPos).toBe(60)
+  })
+
+  it('新书以服务端书架行时间为基准时，首次保存不会误报冲突', async () => {
+    const store = useBookStore()
+    store.catalog = [{ index: 0, title: '第一章' }, { index: 1, title: '第二章' }] as BookChapter[]
+    vi.spyOn(API, 'getBookShelf').mockResolvedValueOnce({
+      data: {
+        isSuccess: true,
+        errorMsg: '',
+        data: [{
+          bookUrl: 'u-new',
+          name: '新书',
+          author: '作者',
+          durChapterIndex: 0,
+          durChapterPos: 0,
+          durChapterTime: 8_000,
+          durChapterTitle: '第一章',
+        }],
+      },
+    } as never)
+
+    const serverBook = await store.fetchShelfBook('u-new')
+    expect(serverBook?.durChapterTime).toBe(8_000)
+    store.setReadingBook(
+      { bookUrl: 'u-new', name: '新书', author: '作者', chapterIndex: 0, chapterPos: 0 } as never,
+      serverBook!.durChapterTime,
+    )
+    const save = vi.spyOn(API, 'saveBookProgress')
+      .mockImplementationOnce(async body => okResponse(body as BookProgress) as never)
+    store.recordReadingProgress(0, 40)
+    await store.saveBookProgress()
+    expect((save.mock.calls[0][0] as SaveBody).baseDurChapterTime).toBe(8_000)
+    expect(store.progressConflict).toBeUndefined()
+  })
+
+  it('回前台检查：服务端时间更新且位置不同触发冲突；绝对位置相同仅推进基准', async () => {
+    const store = setup()
+    const shelfSpy = vi.spyOn(API, 'getBookShelf')
+      .mockResolvedValueOnce({
+        data: {
+          isSuccess: true,
+          errorMsg: '',
+          data: [{
+            bookUrl: 'u', name: 'N', author: 'A',
+            durChapterIndex: 0, durChapterPos: -0, durChapterTime: 200, durChapterTitle: '第一章',
+          }],
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          isSuccess: true,
+          errorMsg: '',
+          data: [{
+            bookUrl: 'u', name: 'N', author: 'A',
+            durChapterIndex: 1, durChapterPos: 50, durChapterTime: 300, durChapterTitle: '第二章',
+          }],
+        },
+      } as never)
+
+    await store.checkForegroundProgressConflict()
+    expect(store.progressConflict).toBeUndefined()
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])].base).toBe(200)
+
+    await store.checkForegroundProgressConflict()
+    expect(shelfSpy).toHaveBeenCalledTimes(2)
+    expect(store.progressConflict).toMatchObject({
+      durChapterIndex: 1,
+      durChapterPos: 50,
+      durChapterTime: 300,
+    })
+  })
+
+  it('连续两次保存失败后，下一次保存仍可恢复尝试而不永久锁死', async () => {
+    const store = setup()
+    const save = vi.spyOn(API, 'saveBookProgress')
+      .mockRejectedValueOnce(new Error('net1'))
+      .mockRejectedValueOnce(new Error('net2'))
+      .mockImplementationOnce(async body => okResponse(body as BookProgress) as never)
+
+    store.recordReadingProgress(0, 15)
+    await store.saveBookProgress()
+    await store.saveBookProgress()
+    await store.saveBookProgress()
+    expect(save).toHaveBeenCalledTimes(3)
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])].pending).toBeUndefined()
+  })
+
+  it('临时书（isSeachBook=true）不触发 saveBookProgress 和前台冲突检查', async () => {
+    const store = useBookStore()
+    store.catalog = [{ index: 0, title: '第一章' }] as BookChapter[]
+    store.setReadingBook(
+      { bookUrl: 'u-temp', name: 'N', author: 'A', chapterIndex: 0, chapterPos: 0, isSeachBook: true } as never,
+      0,
+    )
+    const save = vi.spyOn(API, 'saveBookProgress')
+    const shelf = vi.spyOn(API, 'getBookShelf')
+    store.recordReadingProgress(0, 25)
+    await store.saveBookProgress()
+    await store.checkForegroundProgressConflict()
+    expect(save).not.toHaveBeenCalled()
+    expect(shelf).not.toHaveBeenCalled()
+  })
 })

@@ -70,6 +70,8 @@ const props = defineProps<{
   origin?: string
   hasImageDecode?: boolean
   readWidth?: number | string
+  initialPos?: number
+  progressEnabled?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -77,6 +79,8 @@ const emit = defineEmits<{
   (e: 'reParse'): void
   (e: 'prevChapter'): void
   (e: 'nextChapter'): void
+  (e: 'pageChange', chapterIndex: number, pageIndex: number): void
+  (e: 'userScroll'): void
 }>()
 
 const comicContainerRef = ref<HTMLElement>()
@@ -202,20 +206,81 @@ const setupObserver = () => {
   })
 }
 
+let lastReportedPage = -1
+let scrollRaf = 0
+
+const getClampedTargetPage = (page?: number) => {
+  const count = imageItems.value.length
+  if (count <= 0) return 0
+  return Math.max(0, Math.min(count - 1, Math.abs(Math.trunc(page ?? 0))))
+}
+
+const scrollToPage = (page: number) => {
+  const targetPage = getClampedTargetPage(page)
+  if (targetPage <= 0 || !comicContainerRef.value) return
+  const el = comicContainerRef.value.querySelector(`[data-index="${targetPage}"]`) as HTMLElement | null
+  if (!el) return
+  const top = el.getBoundingClientRect().top + (window.scrollY || document.documentElement.scrollTop)
+  window.scrollTo({ top, behavior: 'auto' })
+}
+
+const detectCurrentPage = () => {
+  if (!props.progressEnabled || !comicContainerRef.value || imageItems.value.length === 0) return
+  const wrappers = comicContainerRef.value.querySelectorAll('.comic-page-wrapper')
+  if (wrappers.length === 0) return
+  const scrollY = window.scrollY || document.documentElement.scrollTop
+  const maxScroll = document.documentElement.scrollHeight - window.innerHeight
+  let current = 0
+  if (scrollY > 0 && maxScroll > 0 && scrollY >= maxScroll - 20) {
+    current = wrappers.length - 1
+  } else {
+    const threshold = Math.min(window.innerHeight * 0.35, 200)
+    for (let i = 0; i < wrappers.length; i++) {
+      const rect = wrappers[i].getBoundingClientRect()
+      if (rect.top <= threshold) {
+        current = i
+      } else {
+        break
+      }
+    }
+  }
+  if (current !== lastReportedPage) {
+    lastReportedPage = current
+    emit('pageChange', props.chapterIndex, current)
+  }
+}
+
+const onWindowScroll = () => {
+  if (scrollRaf) return
+  scrollRaf = window.requestAnimationFrame(() => {
+    scrollRaf = 0
+    detectCurrentPage()
+  })
+}
+
+defineExpose({ scrollToPage })
+
 // 初始化图片列表
 const initImages = () => {
   const width = typeof props.readWidth === 'number' ? props.readWidth : 1080
   const urls = images.value
   const forceProxy = effectiveHasImageDecode.value
+  const restorePage = urls.length > 0
+    ? Math.max(0, Math.min(urls.length - 1, Math.abs(Math.trunc(props.initialPos ?? 0))))
+    : 0
+  const preloadStart = restorePage > 0 ? Math.max(0, restorePage - 1) : 0
+  const preloadEnd = Math.min(urls.length - 1, preloadStart + 3)
+  lastReportedPage = -1
 
   imageItems.value = urls.map((url, idx) => {
+    const shouldLoad = idx >= preloadStart && idx <= preloadEnd
     // 1. 若后端已在中转格式（/image?...），直接使用服务端入口点转为绝对路径
     if (url.startsWith('/image?') || url.startsWith('image?')) {
       return {
         rawUrl: url,
         currentSrc: toAbsoluteUrl(url),
         hasProxied: true,
-        shouldLoad: idx < 3,
+        shouldLoad,
         isLoaded: false,
         loadFailed: false,
       }
@@ -226,7 +291,7 @@ const initImages = () => {
         rawUrl: url,
         currentSrc: url,
         hasProxied: true,
-        shouldLoad: idx < 3,
+        shouldLoad,
         isLoaded: false,
         loadFailed: false,
       }
@@ -238,7 +303,7 @@ const initImages = () => {
         rawUrl: url,
         currentSrc: API.getProxyImageUrl(props.bookUrl, url),
         hasProxied: true,
-        shouldLoad: idx < 3,
+        shouldLoad,
         isLoaded: false,
         loadFailed: false,
       }
@@ -254,13 +319,18 @@ const initImages = () => {
       rawUrl: url,
       currentSrc: clean,
       hasProxied: false,
-      shouldLoad: idx < 3,
+      shouldLoad,
       isLoaded: false,
       loadFailed: false,
     }
   })
 
   setupObserver()
+  nextTick(() => {
+    if (!props.progressEnabled && restorePage > 0) {
+      scrollToPage(restorePage)
+    }
+  })
 }
 
 const onImageLoad = (index: number) => {
@@ -268,6 +338,10 @@ const onImageLoad = (index: number) => {
   if (item) {
     item.isLoaded = true
     item.loadFailed = false
+    const restorePage = getClampedTargetPage(props.initialPos)
+    if (!props.progressEnabled && restorePage > 0 && index < restorePage) {
+      nextTick(() => scrollToPage(restorePage))
+    }
   }
 }
 
@@ -303,7 +377,23 @@ watch(
   { immediate: true, deep: true },
 )
 
+watch(
+  () => props.progressEnabled,
+  enabled => {
+    if (enabled) detectCurrentPage()
+  },
+)
+
+onMounted(() => {
+  window.addEventListener('scroll', onWindowScroll, { passive: true })
+})
+
 onUnmounted(() => {
+  window.removeEventListener('scroll', onWindowScroll)
+  if (scrollRaf) {
+    window.cancelAnimationFrame(scrollRaf)
+    scrollRaf = 0
+  }
   observer?.disconnect()
   observer = null
 })
@@ -325,6 +415,7 @@ const handleScreenClick = (e: MouseEvent) => {
     if (currentScroll <= 20) {
       emit('prevChapter')
     } else {
+      emit('userScroll')
       window.scrollBy({ top: -window.innerHeight * 0.8, behavior: 'smooth' })
     }
   } else if (clickX > rightThreshold) {
@@ -334,6 +425,7 @@ const handleScreenClick = (e: MouseEvent) => {
     if (currentScroll >= maxScroll - 20) {
       emit('nextChapter')
     } else {
+      emit('userScroll')
       window.scrollBy({ top: window.innerHeight * 0.8, behavior: 'smooth' })
     }
   } else {

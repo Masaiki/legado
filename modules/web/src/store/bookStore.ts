@@ -42,10 +42,11 @@ type ProgressSession = {
 }
 
 const MAX_TRACKED_BEACONS = 8
+const samePosition = (aIndex: number, aPos: number, bIndex: number, bPos: number) =>
+  aIndex === bIndex && Math.abs(aPos) === Math.abs(bPos)
 const sameProgress = (a: BookProgress, b: BookProgress) =>
   a.durChapterTime === b.durChapterTime &&
-  a.durChapterIndex === b.durChapterIndex &&
-  a.durChapterPos === b.durChapterPos
+  samePosition(a.durChapterIndex, a.durChapterPos, b.durChapterIndex, b.durChapterPos)
 
 // 服务端 JSON 省略默认值，无作者书的 author 字段缺失：与空串视为同一本书
 const progressKey = (name: string, author: string | undefined) => JSON.stringify([name, author ?? ''])
@@ -203,6 +204,30 @@ export const useBookStore = defineStore('book', {
       console.log(`书籍${name}: 当前书源目录已更新`)
       return data
     },
+    async fetchShelfBook(bookUrl: string): Promise<Book | undefined> {
+      try {
+        const resp = await API.getBookShelf()
+        const { isSuccess, data } = resp.data
+        if (isSuccess !== true || !Array.isArray(data)) return undefined
+        const sorted = [...data].sort((a: Book, b: Book) => {
+          const x = a['durChapterTime'] || 0
+          const y = b['durChapterTime'] || 0
+          return y - x
+        })
+        this.shelfGroupCache['all'] = sorted
+        if (this.currentGroupId === undefined) {
+          this.shelf = sorted
+        }
+        const found = sorted.find(b => b.bookUrl === bookUrl)
+        if (found) {
+          this.updateShelfProgress(found, bookUrl)
+        }
+        return found
+      } catch (e) {
+        console.warn('获取书架最新进度失败:', e)
+        return undefined
+      }
+    },
     setContentLoading(loading: boolean) {
       this.contentLoading = loading
     },
@@ -213,7 +238,12 @@ export const useBookStore = defineStore('book', {
       const cursor = { index: readingBook.chapterIndex, pos: readingBook.chapterPos }
       const session = this.progressSessions[key]
       if (session) {
-        session.base = Math.max(session.base, baseDurChapterTime)
+        if (baseDurChapterTime > session.base) {
+          session.base = baseDurChapterTime
+          session.pending = undefined
+        }
+        session.conflict = undefined
+        session.failures = 0
         session.cursor = cursor
       } else {
         this.progressSessions[key] = { base: baseDurChapterTime, cursor, failures: 0 }
@@ -241,7 +271,11 @@ export const useBookStore = defineStore('book', {
       book.chapterPos = pos
       if (book.isSeachBook) return
       const session = this.progressSessions[progressKey(book.name, book.author)]
-      if (!session || session.conflict || (session.cursor?.index === index && session.cursor.pos === pos)) return
+      if (
+        !session ||
+        session.conflict ||
+        (session.cursor && samePosition(session.cursor.index, session.cursor.pos, index, pos))
+      ) return
       session.cursor = { index, pos }
       session.pending = {
         name: book.name,
@@ -256,12 +290,103 @@ export const useBookStore = defineStore('book', {
     acceptProgressConflict(progress: BookProgress, index: number) {
       const session = this.progressSessions[progressKey(progress.name, progress.author)]
       if (!session?.conflict) return
-      session.base = progress.durChapterTime
+      session.base = Math.max(session.base, progress.durChapterTime)
       sessionStorage.setItem('baseDurChapterTime', String(session.base))
-      session.cursor = { index, pos: progress.durChapterPos }
+      session.cursor = { index, pos: Math.abs(progress.durChapterPos) }
       session.conflict = undefined
       session.pending = undefined
+      session.failures = 0
       this.updateShelfProgress(progress, this.readingBook.bookUrl)
+    },
+    clearProgressConflict(progress?: BookProgress) {
+      const { name, author } = progress ?? this.readingBook
+      const session = this.progressSessions[progressKey(name, author)]
+      if (!session?.conflict) return
+      if (!progress || session.conflict === progress) {
+        session.conflict = undefined
+      }
+    },
+    async keepProgressConflict(conflictProgress: BookProgress) {
+      const { bookUrl, name, author, isSeachBook } = this.readingBook
+      const key = progressKey(name, author)
+      const session = this.progressSessions[key]
+      if (!session) return
+      session.conflict = undefined
+      session.failures = 0
+      session.base = Math.max(session.base, conflictProgress.durChapterTime)
+      if (this.readingBook.bookUrl === bookUrl) {
+        sessionStorage.setItem('baseDurChapterTime', String(session.base))
+      }
+      if (isSeachBook) return
+      const chapter = this.catalog[this.readingBook.chapterIndex]
+      const durChapterIndex = chapter?.index ?? this.readingBook.chapterIndex
+      const durChapterPos = this.readingBook.chapterPos
+      const forcedTime = Math.max(
+        Date.now(),
+        session.base + 1,
+        conflictProgress.durChapterTime + 1,
+        (session.pending?.durChapterTime ?? 0) + 1,
+      )
+      session.cursor = { index: this.readingBook.chapterIndex, pos: durChapterPos }
+      session.pending = {
+        name,
+        author,
+        durChapterIndex,
+        durChapterPos,
+        durChapterTitle: chapter?.title ?? conflictProgress.durChapterTitle,
+        durChapterTime: forcedTime,
+      }
+      await this.saveBookProgress('force')
+    },
+    async checkForegroundProgressConflict(): Promise<void> {
+      const { bookUrl, name, author, isSeachBook } = this.readingBook
+      if (!bookUrl || isSeachBook) return
+      const key = progressKey(name, author)
+      const session = this.progressSessions[key]
+      if (!session || session.conflict) return
+
+      if (session.pending || progressSaves.has(key)) {
+        await this.saveBookProgress()
+      }
+      if (this.readingBook.bookUrl !== bookUrl || session.conflict || session.pending) return
+
+      const serverBook = await this.fetchShelfBook(bookUrl)
+      if (!serverBook || this.readingBook.bookUrl !== bookUrl || session.conflict || session.pending) return
+
+      const serverTime = serverBook.durChapterTime ?? 0
+      if (serverTime <= session.base) return
+
+      const serverProgress: BookProgress = {
+        name: serverBook.name,
+        author: serverBook.author ?? '',
+        durChapterIndex: serverBook.durChapterIndex ?? 0,
+        durChapterPos: serverBook.durChapterPos ?? 0,
+        durChapterTime: serverTime,
+        durChapterTitle: serverBook.durChapterTitle,
+      }
+      if (session.beacons?.some(b => sameProgress(b, serverProgress))) {
+        session.base = Math.max(session.base, serverTime)
+        sessionStorage.setItem('baseDurChapterTime', String(session.base))
+        return
+      }
+
+      const localChapter = this.catalog[this.readingBook.chapterIndex]
+      const localDurChapterIndex = localChapter?.index ?? this.readingBook.chapterIndex
+      const localDurChapterPos = this.readingBook.chapterPos ?? 0
+      if (
+        samePosition(
+          localDurChapterIndex,
+          localDurChapterPos,
+          serverProgress.durChapterIndex,
+          serverProgress.durChapterPos,
+        )
+      ) {
+        session.base = Math.max(session.base, serverTime)
+        sessionStorage.setItem('baseDurChapterTime', String(session.base))
+        return
+      }
+
+      session.conflict = serverProgress
     },
     updateShelfProgress(progress: BookProgress, bookUrl: string) {
       for (const list of [this.shelf, ...Object.values(this.shelfGroupCache)]) {
@@ -307,22 +432,28 @@ export const useBookStore = defineStore('book', {
     clearSearchBooks() {
       this.searchBooks = []
     },
-    saveBookProgress(): Promise<void> {
-      const { bookUrl, name, author } = this.readingBook
+    async saveBookProgress(writeMode: 'auto' | 'force' = 'auto'): Promise<void> {
+      const { bookUrl, name, author, isSeachBook } = this.readingBook
+      if (isSeachBook) return
       const key = progressKey(name, author)
       const queued = progressSaves.get(key)
-      if (queued) return queued
+      if (queued) {
+        if (writeMode !== 'force') return queued
+        await queued.catch(() => {})
+      }
       const session = this.progressSessions[key]
-      if (!session?.pending || session.conflict || session.failures >= 2) return Promise.resolve()
+      if (!session?.pending || session.conflict) return
+      let nextMode: 'auto' | 'force' = writeMode
       const save = async () => {
         let base = session.base
-        while (session.pending && !session.conflict && session.failures < 2) {
+        while (session.pending && !session.conflict) {
           const snapshot = session.pending
+          const mode = nextMode
           try {
             const { data } = await API.saveBookProgress({
               ...snapshot,
               baseDurChapterTime: base,
-              writeMode: 'auto',
+              writeMode: mode,
             }, document.visibilityState === 'hidden')
             if (!data.isSuccess) throw new Error(data.errorMsg)
             if (data.data && data.data.status === 'conflict') {
@@ -343,6 +474,8 @@ export const useBookStore = defineStore('book', {
             }
             this.updateShelfProgress(saved, bookUrl)
             if (session.pending === snapshot) session.pending = undefined
+            nextMode = 'auto'
+            session.failures = 0
           } catch (error) {
             if (session.pending === snapshot) {
               session.failures++
@@ -359,11 +492,12 @@ export const useBookStore = defineStore('book', {
       return request
     },
     flushBookProgressBeacon() {
-      const { name, author } = this.readingBook
+      const { name, author, isSeachBook } = this.readingBook
+      if (isSeachBook) return
       const key = progressKey(name, author)
       const session = this.progressSessions[key]
       const snapshot = session?.pending
-      if (!snapshot || session.conflict || session.failures >= 2 || progressSaves.has(key) ||
+      if (!snapshot || session.conflict || progressSaves.has(key) ||
           session.beaconTime === snapshot.durChapterTime) return
       if (API.saveBookProgressWithBeacon({
         ...snapshot,

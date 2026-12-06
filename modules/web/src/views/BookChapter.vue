@@ -94,6 +94,7 @@
 
         <!-- 漫画模式: 垂直瀑布流居中平铺 -->
         <comic-reader
+          ref="comicRef"
           v-if="effectiveMode === 'comic'"
           :chapterIndex="chapterIndex"
           :title="currentChapterTitle"
@@ -102,10 +103,14 @@
           :origin="store.readingBook.origin"
           :hasImageDecode="hasImageDecode"
           :readWidth="store.config.readWidth"
+          :initialPos="comicRestorePos"
+          :progressEnabled="scrollProgressEnabled"
           @toggleToolbar="showToolBar = !showToolBar"
           @reParse="reParseCurrentChapter"
           @prevChapter="toPreChapter"
           @nextChapter="toNextChapter"
+          @pageChange="onComicPageChange"
+          @userScroll="allowUserScrollProgress"
         />
 
         <!-- 音频模式: 极简有声播放器 -->
@@ -573,6 +578,8 @@ const goBack = () => {
 let contentGeneration = 0
 
 const noPoint = ref(true)
+const comicRef = ref<InstanceType<typeof ComicReader> | null>(null)
+const comicRestorePos = ref(0)
 const getContent = (
   index: number, reloadChapter = true, position = 0, refresh = false, recordChapter = false,
 ) => {
@@ -585,12 +592,6 @@ const getContent = (
   if (reloadChapter) {
     userScrolling.value = false
     store.setShowContent(false)
-    jump(top.value, { duration: 0 })
-    if (store.progressOwner === 'scroll') {
-      chapterIndex.value = index
-      chapterPos.value = position
-    }
-    chapterData.value = []
   }
   const bookUrl = store.readingBook.bookUrl
   // 后端 (GSON) 省略零值字段: 首章 index:0 不出现在 JSON → 用目录行号兜底
@@ -605,14 +606,20 @@ const getContent = (
         if (currentGeneration !== contentGeneration || bookUrl !== store.readingBook.bookUrl) {
           return
         }
-        if (reloadChapter && store.progressOwner === 'scroll' && index !== chapterIndex.value) {
-          return
-        }
         if (res.data.isSuccess) {
           const result = res.data.data
           const offsetMap = typeof result === 'string' ? undefined : result
           const data = offsetMap?.content ?? String(result)
           const content = data.split(/\n+/)
+          if (reloadChapter) {
+            chapterData.value = []
+            comicRestorePos.value = Math.abs(position)
+            if (store.progressOwner === 'scroll') {
+              chapterIndex.value = index
+              chapterPos.value = position
+            }
+            jump(top.value, { duration: 0 })
+          }
           chapterData.value.push({ index, content, title: offsetMap?.displayTitle ?? title, rawContent: data, offsetMap })
           if (reloadChapter && effectiveMode.value === 'text') {
             if (!offsetMap?.exact && !mappingWarningShown) {
@@ -620,34 +627,34 @@ const getContent = (
               toast.warning('该书进度只能按章同步')
             }
             toChapterPos(position)
+          } else if (reloadChapter && effectiveMode.value === 'comic') {
+            nextTick(() => comicRef.value?.scrollToPage(position))
           }
           if (recordChapter && store.progressOwner === 'scroll' && loadingProgressEpoch === progressEpoch) {
-            store.recordReadingProgress(index, 0)
+            store.recordReadingProgress(index, position)
             void store.saveBookProgress()
           }
         } else {
           toast.error(res.data.errorMsg)
-          const content = [res.data.errorMsg]
-          chapterData.value.push({ index, content, title, rawContent: res.data.errorMsg })
+          if (chapterData.value.length === 0) {
+            const content = [res.data.errorMsg]
+            chapterData.value.push({ index, content, title, rawContent: res.data.errorMsg })
+          }
         }
         store.setContentLoading(true)
         noPoint.value = false
         store.setShowContent(true)
-        if (!res.data.isSuccess) {
-          throw res.data
-        }
       },
-      err => {
+      () => {
         if (currentGeneration !== contentGeneration || bookUrl !== store.readingBook.bookUrl) {
           return
         }
-        if (reloadChapter && store.progressOwner === 'scroll' && index !== chapterIndex.value) {
-          return
+        toast.error('获取章节内容失败！')
+        if (chapterData.value.length === 0) {
+          const content = ['获取章节内容失败！']
+          chapterData.value.push({ index, content, title, rawContent: '获取章节内容失败！' })
         }
-        const content = ['获取章节内容失败！']
-        chapterData.value.push({ index, content, title, rawContent: '获取章节内容失败！' })
         store.setShowContent(true)
-        throw err
       },
     ),
   )
@@ -847,9 +854,15 @@ const onPageHide = () => {
   readAloud.stopSyncForPageHide()
   store.flushBookProgressBeacon()
 }
-// 切后台/锁屏只落盘进度、不停止朗读（浏览器允许时继续后台播放）；页面真正卸载才在 pagehide 停止
+// 切后台只落盘进度、不停止朗读（浏览器允许时继续后台播放）；回前台检查服务端是否有其他设备的新进度
 const onVisibilityChange = () => {
-  void store.saveBookProgress()
+  if (document.visibilityState === 'hidden') {
+    void store.saveBookProgress()
+  } else if (document.visibilityState === 'visible') {
+    if (progressReady.value) {
+      void store.checkForegroundProgressConflict()
+    }
+  }
 }
 
 const navigateToChapter = (index: number) => {
@@ -869,35 +882,71 @@ const toPreChapter = () => {
   else toast.info('本章是第一章')
 }
 
+const formatConflictTime = (ts: number): string => {
+  if (!ts || !Number.isFinite(ts)) return '--:--'
+  const date = new Date(ts)
+  const mm = String(date.getMonth() + 1).padStart(2, '0')
+  const dd = String(date.getDate()).padStart(2, '0')
+  const hh = String(date.getHours()).padStart(2, '0')
+  const min = String(date.getMinutes()).padStart(2, '0')
+  return `${mm}-${dd} ${hh}:${min}`
+}
+
 const progressReady = ref(false)
 let promptedConflict: typeof progressConflict.value
 watch([progressConflict, progressReady], async ([progress, ready]) => {
-  if (!progress || progress === promptedConflict || !ready) return
+  if (!progress) {
+    promptedConflict = undefined
+    return
+  }
+  if (progress === promptedConflict || !ready) return
   promptedConflict = progress
   const wasReadAloudOwner = store.progressOwner === 'readAloud'
   if (wasReadAloudOwner && readAloud.isPlayingOrBuffering.value) {
     readAloud.pause()
   }
-  const decision = await msgbox.confirm('另一设备有新进度', '阅读进度', {
-    confirmButtonText: '跳转',
-    cancelButtonText: '暂留',
+  const remoteIndex = catalog.value.findIndex((chapter, i) => (chapter.index ?? i) === progress.durChapterIndex)
+  const remoteChapterTitle =
+    progress.durChapterTitle?.trim() ||
+    (remoteIndex >= 0 ? catalog.value[remoteIndex]?.title : '') ||
+    `第 ${progress.durChapterIndex + 1} 章`
+  const localChapterTitle =
+    currentChapterTitle.value?.trim() ||
+    catalog.value[chapterIndex.value]?.title ||
+    `第 ${chapterIndex.value + 1} 章`
+  const message = `另一设备在 ${formatConflictTime(progress.durChapterTime)} 读到《${remoteChapterTitle}》，当前在《${localChapterTitle}》`
+  const decision = await msgbox.confirm(message, '阅读进度', {
+    confirmButtonText: '跳过去',
+    cancelButtonText: '留在这里',
   }).catch(() => 'cancel')
-  if (decision !== 'confirm' || !isComponentMounted || store.progressConflict !== progress) return
-  const index = catalog.value.findIndex((chapter, i) => (chapter.index ?? i) === progress.durChapterIndex)
-  if (index < 0) {
-    toast.warning('当前目录找不到另一设备的章节')
+  if (store.progressConflict !== progress) return
+  if (decision !== 'confirm') {
+    if (isComponentMounted) {
+      await store.keepProgressConflict(progress)
+    } else {
+      store.clearProgressConflict(progress)
+    }
     return
   }
-  store.acceptProgressConflict(progress, index)
+  if (!isComponentMounted) {
+    store.clearProgressConflict(progress)
+    return
+  }
+  if (remoteIndex < 0) {
+    toast.warning('当前目录找不到另一设备的章节')
+    store.clearProgressConflict(progress)
+    return
+  }
+  store.acceptProgressConflict(progress, remoteIndex)
   if (wasReadAloudOwner) {
-    await readAloud.playFromCurrentPosition(index, progress.durChapterPos, () => {
+    await readAloud.playFromCurrentPosition(remoteIndex, progress.durChapterPos, () => {
       void readAloud.stop()
-      getContent(index, true, progress.durChapterPos)
+      getContent(remoteIndex, true, progress.durChapterPos)
     })
     return
   }
   readAloud.cancelPendingPlayback()
-  getContent(index, true, progress.durChapterPos)
+  getContent(remoteIndex, true, progress.durChapterPos)
 })
 
 const isEditableElement = (target: EventTarget | null): boolean => {
@@ -1141,23 +1190,69 @@ onMounted(async () => {
     coverUrl: cover,
     origin,
   }
+  const explicitTarget = sessionStorage.getItem('explicitChapterTarget') === '1'
+  sessionStorage.removeItem('explicitChapterTarget')
+  const serverIndexRaw = sessionStorage.getItem('serverChapterIndex')
+  sessionStorage.removeItem('serverChapterIndex')
+
   onResize()
   window.addEventListener('resize', onResize)
   // 先登记当前书：loadWebCatalog 以 readingBook 判定响应是否过期，刷新/直开章节页时内存里的
   // readingBook 是空的，不先登记会把唯一的目录响应当成过期丢弃（"目录请求已失效"）
   store.setReadingBook(book, base)
   loadingWrapper(
-    store.loadWebCatalog(book).then(chapters => {
-      const serverIndex = Number(sessionStorage.getItem('serverChapterIndex'))
-      const resolvedIndex = sessionStorage.getItem('serverChapterIndex') !== null
-        ? chapters.findIndex((chapter, index) => (chapter.index ?? index) === serverIndex)
-        : chapterIndex
-      sessionStorage.removeItem('serverChapterIndex')
-      const index = chapters[resolvedIndex] ? resolvedIndex : 0
-      const pos = index === resolvedIndex ? chapterPos : 0
-      store.setReadingBook({ ...book, chapterIndex: index, chapterPos: pos }, base)
+    store.loadWebCatalog(book).then(async chapters => {
+      if (!isComponentMounted || book.bookUrl !== store.readingBook.bookUrl) return
+      let resolvedBase = base
+      let index = 0
+      let pos = 0
+
+      const mapServerIndex = (rawIndex: number) => {
+        const mapped = chapters.findIndex((chapter, idx) => (chapter.index ?? idx) === rawIndex)
+        return mapped >= 0 ? mapped : 0
+      }
+
+      const serverBook = !isSeachBook ? await store.fetchShelfBook(book.bookUrl) : undefined
+      if (!isComponentMounted || book.bookUrl !== store.readingBook.bookUrl) return
+
+      if (serverBook) {
+        resolvedBase = serverBook.durChapterTime ?? base
+        sessionStorage.setItem('baseDurChapterTime', String(resolvedBase))
+        if (!storedBookType && serverBook.type) {
+          bookType.value = serverBook.type
+        }
+        const serverMappedIdx = mapServerIndex(serverBook.durChapterIndex ?? 0)
+        const serverPos = serverBook.durChapterPos ?? 0
+        if (explicitTarget) {
+          const targetIdx = chapters[chapterIndex] ? chapterIndex : 0
+          store.setReadingBook(
+            { ...book, chapterIndex: serverMappedIdx, chapterPos: serverPos, type: bookType.value },
+            resolvedBase,
+          )
+          index = targetIdx
+          pos = 0
+        } else {
+          index = serverMappedIdx
+          pos = serverPos
+          store.setReadingBook(
+            { ...book, chapterIndex: index, chapterPos: pos, type: bookType.value },
+            resolvedBase,
+          )
+        }
+      } else {
+        const resolvedIndex = serverIndexRaw !== null
+          ? chapters.findIndex((chapter, idx) => (chapter.index ?? idx) === Number(serverIndexRaw))
+          : chapterIndex
+        index = chapters[resolvedIndex] ? resolvedIndex : 0
+        pos = index === resolvedIndex ? chapterPos : 0
+        store.setReadingBook(
+          { ...book, chapterIndex: index, chapterPos: pos, type: bookType.value },
+          resolvedBase,
+        )
+      }
+
       progressReady.value = true
-      getContent(index, true, pos)
+      getContent(index, true, pos, false, explicitTarget && !isSeachBook)
       window.addEventListener('keyup', handleKeyPress)
       window.addEventListener('keydown', ignoreKeyPress)
       document.addEventListener('visibilitychange', onVisibilityChange)
@@ -1230,7 +1325,17 @@ const addToBookShelfConfirm = async () => {
       }
 
       try {
-        const resp = await API.saveBook(book)
+        const chapter = catalog.value[book.chapterIndex]
+        const payload = (book.chapterIndex > 0 || book.chapterPos > 0)
+          ? {
+              ...book,
+              durChapterIndex: chapter?.index ?? book.chapterIndex,
+              durChapterPos: book.chapterPos,
+              durChapterTitle: chapter?.title ?? '',
+              durChapterTime: Date.now(),
+            }
+          : book
+        const resp = await API.saveBook(payload)
         if (!resp.data.isSuccess) throw new Error(resp.data.errorMsg || '保存书籍失败')
         book.isSeachBook = false
         isSeachBook.value = false

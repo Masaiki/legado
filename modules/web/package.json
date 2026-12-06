@@ -14,7 +14,7 @@
     "build-only": "vite build",
     "type-check": "vue-tsc --build --force",
     "test": "vitest run",
-    "test:e2e": "node ./e2e/read-aloud.e2e.mjs",
+    "test:e2e": "node ./e2e/read-aloud.e2e.mjs && node ./e2e/progress-sync.e2e.mjs",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write src/"
   },
