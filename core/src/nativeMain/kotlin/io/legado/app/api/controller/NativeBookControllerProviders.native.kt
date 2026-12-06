@@ -63,9 +63,16 @@ object NativeImageControllerProvider : ImageControllerProvider {
                 }
             }
             ?: return@runCatching null
+        getImg(book, this.bookSource, src, width)
+    }.getOrNull()
+
+    override fun getImg(book: Book, bookSource: BookSource?, src: String, width: Int): ByteArray? = runCatching {
+        this.book = book
+        this.bookSource = bookSource
+        this.bookUrl = book.bookUrl
         val storage = BookImageStorageProviders.get()
         // BookImageStorage 路径仅由 book+url 派生, chapter 只参与签名, 占位即可
-        val chapter = BookChapter(url = src, bookUrl = bookUrl)
+        val chapter = BookChapter(url = src, bookUrl = book.bookUrl)
         var path = storage.getImagePath(book, chapter, src)
         if (path == null) {
             runBlocking { BookHelpProviders.get().saveImage(bookSource, book, src, chapter) }

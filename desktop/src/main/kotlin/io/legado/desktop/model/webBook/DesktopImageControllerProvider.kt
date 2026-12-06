@@ -41,9 +41,14 @@ class DesktopImageControllerProvider : ImageControllerProvider {
 
     override fun getImg(bookUrl: String, src: String, width: Int): ByteArray? = runCatching {
         val cached = resolveBookAndSource(bookUrl) ?: return@runCatching null
+        getImg(cached.book, cached.source, src, width)
+    }.getOrNull()
+
+    override fun getImg(book: Book, bookSource: BookSource?, src: String, width: Int): ByteArray? = runCatching {
+        cache = BookSourceCache(book.bookUrl, book, bookSource)
         runBlocking {
             withContext(Dispatchers.IO) {
-                MangaImageBytesLoader.load(src, cached.book, cached.source, coroutineContext)
+                MangaImageBytesLoader.load(src, book, bookSource, coroutineContext)
             }
         }
     }.getOrNull()

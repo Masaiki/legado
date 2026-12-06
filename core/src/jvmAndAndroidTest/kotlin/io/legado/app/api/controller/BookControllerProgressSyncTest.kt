@@ -22,8 +22,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.yield
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -60,6 +63,7 @@ class BookControllerProgressSyncTest {
     @After
     fun tearDown() {
         BookController.resetProgressSyncStateForTest()
+        ImageControllerProviders.resetForTest()
         driver.close()
         AppDbProviders.unregister()
         listOf(dbPath, "$dbPath-wal", "$dbPath-shm").forEach { runCatching { File(it).delete() } }
@@ -387,7 +391,48 @@ class BookControllerProgressSyncTest {
         )
         assertTrue(offlineRes.errorMsg, offlineRes.isSuccess)
         assertEquals(emptyList<BookProgress>(), fakePort.uploads)
-        assertEquals(0, db.bookDao.getBook(offlineUrl)!!.durChapterIndex)
+        val offlineBook = db.bookDao.getBook(offlineUrl)!!
+        assertEquals(0, offlineBook.durChapterIndex)
+        assertEquals(0L, offlineBook.durChapterTime)
+    }
+
+    @Test
+    fun saveBookAfterCloudReadFailureRecoversWhenCloudReturns() = runBlocking {
+        val bookUrl = "https://src.example/recover-book"
+        val cloud = BookProgress(
+            name = "断网后恢复书",
+            author = "作者C",
+            durChapterIndex = 15,
+            durChapterPos = 220,
+            durChapterTime = 1_000L,
+            durChapterTitle = "第十六章",
+        )
+        fakePort.remoteByBookUrl[bookUrl] = cloud
+        fakePort.throwOnBookFetch = true
+
+        val addRes = BookController.saveBook(
+            """{"bookUrl":"$bookUrl","name":"断网后恢复书","author":"作者C","origin":"https://src.example"}"""
+        )
+        assertTrue(addRes.errorMsg, addRes.isSuccess)
+        val storedOffline = db.bookDao.getBook(bookUrl)!!
+        assertEquals(0L, storedOffline.durChapterTime)
+
+        // 恢复网络后首次移动写进度，因 base=0 且云端 1000>0 触发冲突保护而不覆盖云端
+        fakePort.throwOnBookFetch = false
+        val writeResult = saveGuarded(
+            BookProgress("断网后恢复书", "作者C", 0, 50, 5_000L, "第一章"),
+            0L,
+        )
+        assertEquals("conflict", writeResult["status"])
+        assertEquals(cloud, writeResult["progress"])
+
+        // 恢复网络后拉取目录/单书刷新可自动采用云端第 15 章进度
+        insertChapters(bookUrl, 20)
+        BookController.getChapterList(mapOf("url" to listOf(bookUrl)))
+        val recovered = db.bookDao.getBook(bookUrl)!!
+        assertEquals(15, recovered.durChapterIndex)
+        assertEquals(220, recovered.durChapterPos)
+        assertEquals(1_000L, recovered.durChapterTime)
     }
 
     @Test
@@ -418,16 +463,30 @@ class BookControllerProgressSyncTest {
         val shelfUrl = "https://src.example/existing-shelf"
         db.bookDao.insert(shelfBook(shelfUrl, index = 5, pos = 200, time = 5_000L, title = "第六章"))
 
-        val response = BookController.saveBook(
-            """{"bookUrl":"$shelfUrl","name":"测试书","author":"测试作者","origin":"https://src.example"}"""
+        // 1. 仅传 durChapterTitle 且省略 origin/进度字段：不把 origin 洗成 loc_book，也不把索引位置清零
+        val partialTitleRes = BookController.saveBook(
+            """{"bookUrl":"$shelfUrl","durChapterTitle":"第六章（修订）"}"""
         )
-        assertTrue(response.errorMsg, response.isSuccess)
+        assertTrue(partialTitleRes.errorMsg, partialTitleRes.isSuccess)
         assertEquals(emptyList<BookProgress>(), fakePort.uploads)
-        val stored = db.bookDao.getBook(shelfUrl)!!
-        assertEquals(5, stored.durChapterIndex)
-        assertEquals(200, stored.durChapterPos)
-        assertEquals(5_000L, stored.durChapterTime)
-        assertEquals("第六章", stored.durChapterTitle)
+        val afterPartial = db.bookDao.getBook(shelfUrl)!!
+        assertEquals("https://src.example", afterPartial.origin)
+        assertEquals(5, afterPartial.durChapterIndex)
+        assertEquals(200, afterPartial.durChapterPos)
+        assertEquals(5_000L, afterPartial.durChapterTime)
+        assertEquals("第六章（修订）", afterPartial.durChapterTitle)
+
+        // 2. 完整元数据更新：customCoverUrl、group、customTag 生效且保留已有进度
+        val fullUpdateRes = BookController.saveBook(
+            """{"bookUrl":"$shelfUrl","name":"测试书","author":"测试作者","customCoverUrl":"https://img/c.jpg","group":4,"customTag":"科幻"}"""
+        )
+        assertTrue(fullUpdateRes.errorMsg, fullUpdateRes.isSuccess)
+        val afterFull = db.bookDao.getBook(shelfUrl)!!
+        assertEquals("https://img/c.jpg", afterFull.customCoverUrl)
+        assertEquals(4L, afterFull.group)
+        assertEquals("科幻", afterFull.customTag)
+        assertEquals(5, afterFull.durChapterIndex)
+        assertEquals(200, afterFull.durChapterPos)
     }
 
     @Test
@@ -436,16 +495,239 @@ class BookControllerProgressSyncTest {
         db.bookDao.insert(book)
         fakePort.remoteByBookUrl[book.bookUrl] = BookProgress(book).copy(durChapterPos = -2500, durChapterTime = 300)
 
+        // C1/C2: 位置（取绝对值）未变且非 force，不误报冲突、不回退或刷新时间、也不重复上传云端
         val samePosAttempt = BookProgress(book).copy(durChapterPos = 2500, durChapterTime = 400)
         val sameResult = saveGuarded(samePosAttempt, 100)
         assertEquals("saved", sameResult["status"])
-        assertEquals("uploaded", sameResult["cloud"])
-        assertEquals(listOf(samePosAttempt), fakePort.uploads)
+        assertEquals("skipped", sameResult["cloud"])
+        assertEquals(200L, db.bookDao.getBook(book.bookUrl)!!.durChapterTime)
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
 
-        // 同章但绝对位置不同仍判定为冲突
+        // 提交较旧时间且同位置同样不回退时间
+        val olderSameAttempt = BookProgress(book).copy(durChapterPos = 2500, durChapterTime = 50)
+        val olderResult = saveGuarded(olderSameAttempt, 100)
+        assertEquals("saved", olderResult["status"])
+        assertEquals(200L, db.bookDao.getBook(book.bookUrl)!!.durChapterTime)
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+
+        // 同章但绝对位置不同仍判定为冲突，且返回真正冲突的云端记录
         val diffPosAttempt = BookProgress(book).copy(durChapterPos = 2400, durChapterTime = 500)
         val diffResult = saveGuarded(diffPosAttempt, 100)
         assertEquals("conflict", diffResult["status"])
+        assertEquals(fakePort.remoteByBookUrl[book.bookUrl], diffResult["progress"])
+
+        // 真正发生位置移动且基准更新后，写库并上传云端
+        val movedAttempt = BookProgress(book).copy(durChapterPos = 2600, durChapterTime = 600)
+        val movedResult = saveGuarded(movedAttempt, 300)
+        assertEquals("saved", movedResult["status"])
+        assertEquals("uploaded", movedResult["cloud"])
+        assertEquals(listOf(movedAttempt), fakePort.uploads)
+    }
+
+    @Test
+    fun conflictSelectionPicksActualConflictingCandidateEvenWhenLocalMatchesPosition() = runBlocking {
+        val book = shelfBook("https://src.example/pick-conflict", 2, -2500, 500, "第三章")
+        db.bookDao.insert(book)
+        val cloud = BookProgress(book).copy(durChapterIndex = 5, durChapterPos = 100, durChapterTime = 400, durChapterTitle = "第六章")
+        fakePort.remoteByBookUrl[book.bookUrl] = cloud
+
+        // local=500 同位置（非冲突），cloud=400 不同位置（真正冲突）：必须返回 cloud 而非 local
+        val attempt = BookProgress(book).copy(durChapterPos = 2500, durChapterTime = 600)
+        val result = saveGuarded(attempt, 100)
+        assertEquals("conflict", result["status"])
+        assertEquals(cloud, result["progress"])
+    }
+
+    @Test
+    fun concurrentSaveBookRejectsDuplicateAndPreservesOriginalBookAndChapters() = runBlocking {
+        val urlA = "https://src-a.example/race/a"
+        val urlB = "https://src-b.example/race/b"
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fakePort.beforeFetch = {
+            if (!entered.isCompleted) {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+
+        // B 先发起入架并在云读取处挂起
+        val jobB = async {
+            BookController.saveBook("""{"bookUrl":"$urlB","name":"竞态书","author":"竞态作者","origin":"https://src-b.example"}""")
+        }
+        entered.await()
+
+        // 挂起期间 A 入架并插入目录
+        val resA = BookController.saveBook("""{"bookUrl":"$urlA","name":"竞态书","author":"竞态作者","origin":"https://src-a.example"}""")
+        assertTrue(resA.errorMsg, resA.isSuccess)
+        insertChapters(urlA, 5)
+
+        // 放行 B：事务内重新判重后必须拒绝 B，保留 A 与其 5 章目录
+        release.complete(Unit)
+        val resB = jobB.await()
+        assertFalse(resB.isSuccess)
+        assertEquals("书架已有同名书，请先换源或移出", resB.errorMsg)
+        assertNotNull(db.bookDao.getBook(urlA))
+        assertEquals(5, db.bookChapterDao.getChapterList(urlA).size)
+        assertEquals(null, db.bookDao.getBook(urlB))
+    }
+
+    @Test
+    fun concurrentSaveBookDoesNotDeleteRecentlyPromotedShelfBook() = runBlocking {
+        val urlA = "https://src-a.example/promote/a"
+        val urlB = "https://src-b.example/promote/b"
+        db.bookDao.insert(
+            shelfBook(urlA, 0, 0, 100, "第一章").apply {
+                name = "晋升书"
+                author = "晋升作者"
+                type = type or BookType.notShelf
+            }
+        )
+        insertChapters(urlA, 3)
+
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fakePort.beforeFetch = {
+            if (!entered.isCompleted) {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+
+        // B 预检时看到 A 是 notShelf，挂起云读取
+        val jobB = async {
+            BookController.saveBook("""{"bookUrl":"$urlB","name":"晋升书","author":"晋升作者","origin":"https://src-b.example"}""")
+        }
+        entered.await()
+
+        // 挂起期间 A 被晋升为在架书
+        val resA = BookController.saveBook("""{"bookUrl":"$urlA","name":"晋升书","author":"晋升作者","origin":"https://src-a.example"}""")
+        assertTrue(resA.errorMsg, resA.isSuccess)
+        assertEquals(0, db.bookDao.getBook(urlA)!!.type and BookType.notShelf)
+
+        // 放行 B：不得再删除刚入架的 A
+        release.complete(Unit)
+        val resB = jobB.await()
+        assertFalse(resB.isSuccess)
+        assertEquals("书架已有同名书，请先换源或移出", resB.errorMsg)
+        assertNotNull(db.bookDao.getBook(urlA))
+        assertEquals(3, db.bookChapterDao.getChapterList(urlA).size)
+    }
+
+    @Test
+    fun tempSameNameSourceServesContentAndProxyImageAndRebuildsAfterEviction() = runBlocking {
+        val base = "https://src-b.example"
+        val urlA = "https://src-a.example/same/a"
+        val urlB = "$base/book"
+        val srcB = BookSource(
+            bookSourceUrl = base,
+            bookSourceName = "临时测试源B",
+            ruleToc = """{"chapterList":"a","chapterName":"text","chapterUrl":"href"}""",
+            ruleContent = """{"content":"#c@text"}""",
+        )
+        db.bookSourceDao.insert(srcB)
+
+        // 捕获传给 ImageControllerProvider 的 Book 与 BookSource
+        var imgBook: Book? = null
+        var imgSource: BookSource? = null
+        ImageControllerProviders.register(object : ImageControllerProvider {
+            override fun getCover(coverPath: String?): ByteArray? = null
+            override fun getImg(bookUrl: String, src: String, width: Int): ByteArray? = null
+            override fun getImg(book: Book, bookSource: BookSource?, src: String, width: Int): ByteArray {
+                imgBook = book
+                imgSource = bookSource
+                return byteArrayOf(1, 2, 3)
+            }
+        })
+
+        val tocEntered = CompletableDeferred<Unit>()
+        val tocRelease = CompletableDeferred<Unit>()
+        val tempChapters = listOf(
+            BookChapter(url = "$urlB/ch0", title = "第一章", bookUrl = urlB, index = 0),
+            BookChapter(url = "$urlB/ch1", title = "第二章", bookUrl = urlB, index = 1),
+        )
+        BookController.fetchTocForTest = { _, _ ->
+            if (!tocEntered.isCompleted) {
+                tocEntered.complete(Unit)
+                tocRelease.await()
+            }
+            tempChapters
+        }
+
+        // B 发起 refreshToc 并在拉取目录阶段挂起，期间 A 入架
+        val tocJob = async {
+            BookController.getChapterList(
+                mapOf(
+                    "url" to listOf(urlB),
+                    "origin" to listOf(base),
+                    "name" to listOf("并发测试书"),
+                    "author" to listOf("同作者"),
+                    "tocUrl" to listOf("$base/toc"),
+                )
+            )
+        }
+        tocEntered.await()
+        val saveA = BookController.saveBook(
+            """{"bookUrl":"$urlA","name":"并发测试书","author":"同作者","origin":"https://src-a.example","durChapterIndex":7,"durChapterPos":88,"durChapterTime":4000}"""
+        )
+        assertTrue(saveA.errorMsg, saveA.isSuccess)
+        insertChapters(urlA, 8)
+        tocRelease.complete(Unit)
+
+        val tocRes = tocJob.await()
+        assertTrue(tocRes.errorMsg, tocRes.isSuccess)
+        // A 未被替换，原进度与目录完好
+        val bookA = db.bookDao.getBook(urlA)!!
+        assertEquals(7, bookA.durChapterIndex)
+        assertEquals(8, db.bookChapterDao.getChapterList(urlA).size)
+        assertEquals(null, db.bookDao.getBook(urlB))
+
+        // 另一标签调 deleteBook 不得影响仍在阅读的临时书正文；/image 透传 B 的 Book 与 BookSource
+        BookController.deleteBook("""{"bookUrl":"$urlB","name":"并发测试书","author":"同作者"}""")
+        val contentRes = BookController.getBookContent(
+            mapOf("url" to listOf(urlB), "origin" to listOf(base), "index" to listOf("0"))
+        )
+        assertTrue(contentRes.errorMsg, contentRes.isSuccess)
+        assertEquals("正文内容", contentRes.data)
+
+        val imgRes = BookController.getImg(mapOf("url" to listOf(urlB), "path" to listOf("https://img.test/1.jpg")))
+        assertTrue(imgRes.errorMsg, imgRes.isSuccess)
+        assertArrayEquals(byteArrayOf(1, 2, 3), imgRes.data as ByteArray)
+        assertEquals(urlB, imgBook?.bookUrl)
+        assertEquals(base, imgSource?.bookSourceUrl)
+
+        // 模拟进程/缓存淘汰清空后，带 origin 的 getBookContent 能自动重建临时目录并返回正文
+        BookController.resetProgressSyncStateForTest(fakePort)
+        BookController.fetchTocForTest = { _, _ -> tempChapters }
+        val rebuiltContentRes = BookController.getBookContent(
+            mapOf(
+                "url" to listOf(urlB),
+                "origin" to listOf(base),
+                "name" to listOf("并发测试书"),
+                "author" to listOf("同作者"),
+                "tocUrl" to listOf("$base/toc"),
+                "index" to listOf("0"),
+            )
+        )
+        assertTrue(rebuiltContentRes.errorMsg, rebuiltContentRes.isSuccess)
+        assertEquals("正文内容", rebuiltContentRes.data)
+    }
+
+    @Test
+    fun getBooksWithBookUrlParamSyncsSingleBook() = runBlocking {
+        val bookUrl = "https://src.example/single-sync"
+        db.bookDao.insert(shelfBook(bookUrl, 1, 10, 1_000L, "第二章"))
+        fakePort.remoteByBookUrl[bookUrl] = BookProgress("测试书", "测试作者", 4, 80, 2_000L, "第五章")
+
+        val res = BookController.getBooks(mapOf("bookUrl" to listOf(bookUrl)))
+        assertTrue(res.isSuccess)
+        assertEquals(0, fakePort.shelfSyncCalls)
+        assertEquals(1, fakePort.bookFetchCalls)
+        @Suppress("UNCHECKED_CAST")
+        val list = res.data as List<Book>
+        assertEquals(1, list.size)
+        assertEquals(4, list.single().durChapterIndex)
+        assertEquals(80, list.single().durChapterPos)
     }
 
     private suspend fun saveGuarded(progress: BookProgress, base: Long, mode: String = "auto"): Map<*, *> {
@@ -580,6 +862,7 @@ class BookControllerProgressSyncTest {
 }
 
 private class TestDbAccessor(private val db: AppDatabase) : AppDbAccessor {
+    private val txMutex = Mutex()
     override val bookDao get() = db.bookDao
     override val bookSourceDao get() = db.bookSourceDao
     override val bookChapterDao get() = db.bookChapterDao
@@ -598,10 +881,11 @@ private class TestDbAccessor(private val db: AppDatabase) : AppDbAccessor {
     override val bookmarkDao get() = db.bookmarkDao
     override val searchKeywordDao get() = db.searchKeywordDao
     override val keyboardAssistsDao get() = db.keyboardAssistsDao
-    override suspend fun <R> runInTransactionSuspending(block: suspend () -> R): R = block()
+    override suspend fun <R> runInTransactionSuspending(block: suspend () -> R): R =
+        txMutex.withLock { block() }
 
     override suspend fun <R> runInTransactionSuspending(
         onCommitted: () -> Unit,
         block: suspend () -> R,
-    ): R = block().also { onCommitted() }
+    ): R = txMutex.withLock { block().also { onCommitted() } }
 }
