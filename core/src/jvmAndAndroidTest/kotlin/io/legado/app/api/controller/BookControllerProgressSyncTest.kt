@@ -25,6 +25,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -326,6 +328,124 @@ class BookControllerProgressSyncTest {
         assertEquals("conflict", second.await()["status"])
         assertEquals(15, db.bookDao.getBook(book.bookUrl)?.durChapterPos)
         assertEquals(1, fakePort.uploads.size)
+    }
+
+    @Test
+    fun saveBookAdoptsExistingCloudProgressWithoutUploadingZero() = runBlocking {
+        val bookUrl = "https://src.example/new-cloud-book"
+        val cloud = BookProgress(
+            name = "云端已有书",
+            author = "云端作者",
+            durChapterIndex = 18,
+            durChapterPos = 420,
+            durChapterTime = 8_000L,
+            durChapterTitle = "第十九章",
+        )
+        fakePort.remoteByBookUrl[bookUrl] = cloud
+
+        val sparseSearchJson = """
+            {
+              "bookUrl": "$bookUrl",
+              "name": "云端已有书",
+              "author": "云端作者",
+              "origin": "https://src.example",
+              "originName": "测试源",
+              "tocUrl": "$bookUrl/toc"
+            }
+        """.trimIndent()
+        val response = BookController.saveBook(sparseSearchJson)
+        assertTrue(response.errorMsg, response.isSuccess)
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+
+        val saved = db.bookDao.getBook(bookUrl)
+        assertNotNull(saved)
+        assertEquals(0, saved!!.type and BookType.notShelf)
+        assertEquals(18, saved.durChapterIndex)
+        assertEquals(420, saved.durChapterPos)
+        assertEquals(8_000L, saved.durChapterTime)
+        assertEquals("第十九章", saved.durChapterTitle)
+        assertEquals(fakePort.now, saved.syncTime)
+    }
+
+    @Test
+    fun saveBookDoesNotUploadOnMissingCloudOrReadFailure() = runBlocking {
+        val missingUrl = "https://src.example/brand-new"
+        val missingRes = BookController.saveBook(
+            """{"bookUrl":"$missingUrl","name":"全新书","author":"作者A","origin":"https://src.example"}"""
+        )
+        assertTrue(missingRes.errorMsg, missingRes.isSuccess)
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+        val savedMissing = db.bookDao.getBook(missingUrl)!!
+        assertEquals(0, savedMissing.durChapterIndex)
+        assertEquals(0, savedMissing.durChapterPos)
+        assertEquals(fakePort.now, savedMissing.durChapterTime)
+
+        fakePort.throwOnBookFetch = true
+        val offlineUrl = "https://src.example/offline-add"
+        val offlineRes = BookController.saveBook(
+            """{"bookUrl":"$offlineUrl","name":"离线加书","author":"作者B","origin":"https://src.example"}"""
+        )
+        assertTrue(offlineRes.errorMsg, offlineRes.isSuccess)
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+        assertEquals(0, db.bookDao.getBook(offlineUrl)!!.durChapterIndex)
+    }
+
+    @Test
+    fun saveBookRejectsSameNameDifferentSourceAndPreservesOriginalShelfBook() = runBlocking {
+        val shelfUrl = "https://src-a.example/book/1"
+        db.bookDao.insert(shelfBook(shelfUrl, index = 12, pos = 345, time = 9_000L, title = "第十三章"))
+        insertChapters(shelfUrl, 15)
+
+        val otherUrl = "https://src-b.example/book/99"
+        val response = BookController.saveBook(
+            """{"bookUrl":"$otherUrl","name":"测试书","author":"测试作者","origin":"https://src-b.example"}"""
+        )
+        assertFalse(response.isSuccess)
+        assertEquals("书架已有同名书，请先换源或移出", response.errorMsg)
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+
+        val original = db.bookDao.getBook(shelfUrl)
+        assertNotNull(original)
+        assertEquals(12, original!!.durChapterIndex)
+        assertEquals(345, original.durChapterPos)
+        assertEquals(9_000L, original.durChapterTime)
+        assertEquals(15, db.bookChapterDao.getChapterList(shelfUrl).size)
+        assertEquals(null, db.bookDao.getBook(otherUrl))
+    }
+
+    @Test
+    fun saveBookPreservesExistingShelfProgressForSparseJson() = runBlocking {
+        val shelfUrl = "https://src.example/existing-shelf"
+        db.bookDao.insert(shelfBook(shelfUrl, index = 5, pos = 200, time = 5_000L, title = "第六章"))
+
+        val response = BookController.saveBook(
+            """{"bookUrl":"$shelfUrl","name":"测试书","author":"测试作者","origin":"https://src.example"}"""
+        )
+        assertTrue(response.errorMsg, response.isSuccess)
+        assertEquals(emptyList<BookProgress>(), fakePort.uploads)
+        val stored = db.bookDao.getBook(shelfUrl)!!
+        assertEquals(5, stored.durChapterIndex)
+        assertEquals(200, stored.durChapterPos)
+        assertEquals(5_000L, stored.durChapterTime)
+        assertEquals("第六章", stored.durChapterTitle)
+    }
+
+    @Test
+    fun guardedSaveTreatsNegativeAndPositiveChapterEndAsSamePosition() = runBlocking {
+        val book = shelfBook("https://src.example/abs-pos", 2, -2500, 200, "第三章")
+        db.bookDao.insert(book)
+        fakePort.remoteByBookUrl[book.bookUrl] = BookProgress(book).copy(durChapterPos = -2500, durChapterTime = 300)
+
+        val samePosAttempt = BookProgress(book).copy(durChapterPos = 2500, durChapterTime = 400)
+        val sameResult = saveGuarded(samePosAttempt, 100)
+        assertEquals("saved", sameResult["status"])
+        assertEquals("uploaded", sameResult["cloud"])
+        assertEquals(listOf(samePosAttempt), fakePort.uploads)
+
+        // 同章但绝对位置不同仍判定为冲突
+        val diffPosAttempt = BookProgress(book).copy(durChapterPos = 2400, durChapterTime = 500)
+        val diffResult = saveGuarded(diffPosAttempt, 100)
+        assertEquals("conflict", diffResult["status"])
     }
 
     private suspend fun saveGuarded(progress: BookProgress, base: Long, mode: String = "auto"): Map<*, *> {
