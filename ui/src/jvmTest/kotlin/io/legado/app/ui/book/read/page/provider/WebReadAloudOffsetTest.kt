@@ -272,6 +272,17 @@ class WebReadAloudOffsetTest {
         }
         val previous = runCatching { LocalBookLocators.get() }.getOrNull()
         LocalBookLocators.register(JvmLocalBookLocator())
+        val previousFiles = runCatching { FileBookProviders.get() }.getOrNull()
+        // EpubFile 单本缓存按文件修改时间判断是否被替换
+        FileBookProviders.register(Proxy.newProxyInstance(
+            FileBookAccessor::class.java.classLoader,
+            arrayOf(FileBookAccessor::class.java),
+        ) { _, method, _ ->
+            when (method.name.substringBefore('-')) {
+                "getLastModified" -> file.lastModified() // Result<Long> is unboxed on the JVM interface.
+                else -> error("Unexpected file call: ${method.name}")
+            }
+        } as FileBookAccessor)
         try {
             val local = book.copy(bookUrl = file.absolutePath, originName = file.name, coverUrl = file.absolutePath)
             local.config.imageStyle = Book.imgStyleText
@@ -289,6 +300,10 @@ class WebReadAloudOffsetTest {
             LocalBookLocators::class.java.getDeclaredField("impl").apply {
                 isAccessible = true
                 set(null, previous)
+            }
+            FileBookProviders::class.java.getDeclaredField("impl").apply {
+                isAccessible = true
+                set(null, previousFiles)
             }
             file.delete()
         }
