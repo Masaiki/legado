@@ -54,7 +54,7 @@ import kotlinx.atomicfu.locks.synchronized
  *
  * # 接口契约
  * 实现 [BaseFileBook] 五方法: [upBookInfo] / [getChapterList] / [getContent] / [getImage] / [clear]。
- * 与 jvm 端 companion object 单例缓存模式一致 (按 bookUrl 复用 [EpubFile] 实例)。
+ * 与 jvm 端 companion object 单例缓存模式一致 (同一 bookUrl 且文件未被替换时复用 [EpubFile] 实例)。
  */
 class EpubFile(var book: Book) {
 
@@ -63,9 +63,14 @@ class EpubFile(var book: Book) {
         private val lock = SynchronizedObject()
         private var eFile: EpubFile? = null
 
+        /** [eFile] 建立时的文件版本戳, 见 [fileStamp]。 */
+        private var eFileStamp: Long? = null
+
         private fun getEFile(book: Book): EpubFile = synchronized(lock) {
-            if (eFile == null || eFile?.book?.bookUrl != book.bookUrl) {
+            val stamp = book.fileStamp()
+            if (eFile == null || eFile?.book?.bookUrl != book.bookUrl || eFileStamp != stamp) {
                 eFile = EpubFile(book)
+                eFileStamp = stamp
                 return@synchronized eFile!!
             }
             eFile?.book = book

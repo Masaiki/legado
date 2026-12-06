@@ -7,6 +7,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.model.fileBook.BaseFileBook
 import io.legado.app.model.fileBook.FileBookAccessor
 import io.legado.app.model.fileBook.FileBookProviders
+import io.legado.app.model.fileBook.TextFile
 import io.legado.app.model.fileBook.TextFileCore
 import io.legado.app.model.fileBook.completeTxtEncodingSample
 import io.legado.app.utils.InputStream
@@ -54,6 +55,54 @@ class LocalBookContentTest {
             assertContains(second, "第二段正文")
             assertFalse(second.contains("第一段正文"))
             assertEquals(bytes.size.toLong(), chapters.last().end)
+        }
+    }
+
+    @Test
+    fun txtReplacedUnderSameBookUrlReadsNewFileInsteadOfCachedBytes() {
+        // 同名覆盖导入: bookUrl 不变, 文件内容与修改时间都变 (导入时 latestChapterTime 取文件修改时间)
+        val old = ("第一章 开始\n" + "旧正文uploadedimage\n".repeat(400) + "第二章 继续\n" + "旧尾段\n".repeat(400)).encodeToByteArray()
+        val new = ("第一章 开始\n" + "新正文\n".repeat(300) + "第二章 继续\n" + "新尾段终于，好\n".repeat(300)).encodeToByteArray()
+        var bytes = old
+        var stamp = 1_000L
+        var opens = 0
+        val previousFiles = runCatching { FileBookProviders.get() }.getOrNull()
+        FileBookProviders.register(proxy { name, _ ->
+            when (name) {
+                "getBookInputStream" -> { opens++; bytes.toInputStream() }
+                "getLastModified" -> stamp // Result<Long> is unboxed on the JVM interface.
+                else -> error("Unexpected file call: $name")
+            }
+        })
+        fun importedBook() = Book(bookUrl = "file:///books/same.txt", originName = "same.txt",
+            type = BookType.local, charset = "UTF-8", tocUrl = "^第.*章.*$", latestChapterTime = stamp)
+                .apply { config.splitLongChapter = false }
+        try {
+            TextFile.clear()
+            val oldBook = importedBook()
+            val oldChapters = TextFile.getChapterList(oldBook)
+            assertContains(TextFile.getContent(oldBook, oldChapters.last()), "旧尾段")
+            // 文件未变时沿用缓存: 再读同一章不重新打开文件
+            val opensBeforeReread = opens
+            TextFile.getContent(oldBook, oldChapters.first())
+            assertEquals(opensBeforeReread, opens)
+
+            bytes = new
+            stamp = 2_000L
+            val newBook = importedBook()
+            val newChapters = TextFile.getChapterList(newBook)
+            for (chapter in newChapters) {
+                val content = TextFile.getContent(newBook, chapter)
+                assertFalse(content.contains("uploadedimage") || content.contains("旧"), content.take(40))
+                assertFalse(content.contains('\uFFFD'), content.takeLast(40))
+            }
+            assertContains(TextFile.getContent(newBook, newChapters.last()), "新尾段终于，好")
+        } finally {
+            TextFile.clear()
+            FileBookProviders::class.java.getDeclaredField("impl").apply {
+                isAccessible = true
+                set(null, previousFiles)
+            }
         }
     }
 

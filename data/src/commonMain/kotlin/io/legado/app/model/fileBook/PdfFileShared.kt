@@ -17,7 +17,7 @@ import kotlinx.atomicfu.locks.synchronized
  *
  * 骨架只做编排: 每 [PAGE_SIZE] 页一章 (`分段_N`, url `pdf_N`)、正文按
  * `<img src="页码">` 拼装、首页渲染 JPEG 写封面、打开失败按"书籍导入异常"处理、
- * 按 bookUrl 换书关闭重建单例。渲染后端 (app PdfRenderer / 桌面 PDFBox /
+ * 按 bookUrl 换书、或文件被替换 (版本戳变化) 时关闭重建单例。渲染后端 (app PdfRenderer / 桌面 PDFBox /
  * iOS、鸿蒙端各自实现) 经 [PdfRenderProviders] 注入 [PdfRenderPort]。
  *
  * 文档操作和清理使用同一互斥锁。锁顺序为骨架 → 渲染端口，端口不得回调骨架或阅读层。
@@ -28,6 +28,9 @@ object PdfFileShared : BaseFileBook {
 
     private var pFile: PdfBookFile? = null
 
+    /** [pFile] 建立时的文件版本戳, 见 [fileStamp]。 */
+    private var pFileStamp: Long? = null
+
     private val lock = SynchronizedObject()
 
     /** pdf分页尺寸 */
@@ -35,9 +38,11 @@ object PdfFileShared : BaseFileBook {
 
     /** 选书/换书重建 (调用方须已持 [lock], 见各入口); 关闭旧文档在此同步完成。 */
     private fun getPFile(book: Book): PdfBookFile {
-        if (pFile == null || pFile?.book?.bookUrl != book.bookUrl || pFile?.invalid == true) {
+        val stamp = book.fileStamp()
+        if (pFile == null || pFile?.book?.bookUrl != book.bookUrl || pFile?.invalid == true || pFileStamp != stamp) {
             pFile?.closePdf()
             pFile = PdfBookFile(book)
+            pFileStamp = stamp
         } else {
             pFile?.book = book
         }

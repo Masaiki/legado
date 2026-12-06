@@ -2,7 +2,6 @@ package io.legado.app.model.fileBook
 
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
-import io.legado.app.help.book.isLocalModified
 import io.legado.app.utils.InputStream
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -18,9 +17,14 @@ object TextFile : BaseFileBook {
     private val lock = SynchronizedObject()
     private var core: TextFileCore? = null
 
+    /** [core] 建立时的文件版本戳, 见 [fileStamp]。 */
+    private var coreStamp: Long? = null
+
     private fun getCore(book: Book): TextFileCore = synchronized(lock) {
         val cur = core
-        if (cur == null || cur.book.bookUrl != book.bookUrl || book.isLocalModified()) {
+        val stamp = book.fileStamp()
+        if (cur == null || cur.book.bookUrl != book.bookUrl || coreStamp != stamp) {
+            coreStamp = stamp
             TextFileCore(book).also { core = it }
         } else {
             cur.book = book

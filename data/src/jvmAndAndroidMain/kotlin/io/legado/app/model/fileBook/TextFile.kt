@@ -3,7 +3,6 @@ package io.legado.app.model.fileBook
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.exception.EmptyFileException
-import io.legado.app.help.book.isLocalModified
 import java.io.FileNotFoundException
 import java.io.InputStream
 
@@ -19,10 +18,15 @@ class TextFile(book: Book) {
     companion object : BaseFileBook {
         private var textFile: TextFile? = null
 
+        /** [textFile] 建立时的文件版本戳, 见 [fileStamp]。 */
+        private var textFileStamp: Long? = null
+
         @Synchronized
         private fun getTextFile(book: Book): TextFile {
-            if (textFile == null || textFile?.core?.book?.bookUrl != book.bookUrl || book.isLocalModified()) {
+            val stamp = book.fileStamp()
+            if (textFile == null || textFile?.core?.book?.bookUrl != book.bookUrl || textFileStamp != stamp) {
                 textFile = TextFile(book)
+                textFileStamp = stamp
                 return textFile!!
             }
             textFile?.core?.book = book

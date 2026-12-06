@@ -59,3 +59,12 @@ interface BaseFileBook {
     /** 清理资源 (关闭文件句柄/缓存等)。 */
     fun clear() {}
 }
+
+/**
+ * 单本解析器缓存的文件版本戳: 书籍文件的最后修改时间, 取不到 (远程书 / 文件不在) 为 null。
+ *
+ * 各解析器只缓存最近读过的一本书 (TXT 字节缓冲 / EPUB、CBZ 压缩包 / PDF 文档), 只按 bookUrl
+ * 判断是否同一本不够: 同名覆盖导入 (下架后重新上传同名文件、WiFi 传书) 不改 bookUrl,
+ * 旧文件的内容会被继续拿来套新文件的目录。缓存须同时比对此戳, 文件一换即重建。
+ */
+internal fun Book.fileStamp(): Long? = FileBookProviders.get().getLastModified(this).getOrNull()

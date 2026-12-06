@@ -18,6 +18,7 @@ import io.legado.app.help.book.BookChapterLoader
 import io.legado.app.help.book.BookHelpProviders
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.book.ContentProcessorProviders
+import io.legado.app.help.book.LocalBookLocators
 import io.legado.app.help.book.addType
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.removeType
@@ -707,8 +708,17 @@ object BookController {
             if (readBookProvider != null && readBookProvider.currentBookUrl == book.bookUrl) {
                 readBookProvider.clearCurrentBook()
             }
-            AppDbProviders.get().bookDao.delete(book)
+            val bookDao = AppDbProviders.get().bookDao
+            val stored = bookDao.getBook(book.bookUrl)
+            bookDao.delete(book)
             book.addType(BookType.notShelf)
+            // 本地书与原生下架同口径: 清路径记忆与应用私有的章节缓存/封面, 不删源文件。
+            // 否则同名重新导入 (bookUrl 不变) 会读到旧文件留下的章节缓存。
+            // 取库中记录而非请求体: 封面路径会被删除, 不能用客户端传来的值
+            stored?.takeIf { it.isLocal }?.let {
+                LocalBookLocators.get().removeLocalPathCache(it)
+                FileBook.deleteBook(it, false)
+            }
             return returnData.setData("")
         }
         return returnData.setErrorMsg("格式不对")

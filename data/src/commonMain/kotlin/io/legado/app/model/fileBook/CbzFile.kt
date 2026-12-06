@@ -52,9 +52,14 @@ class CbzFile(var book: Book) {
         @Volatile
         private var eFile: CbzFile? = null
 
+        /** [eFile] 建立时的文件版本戳, 见 [fileStamp]。 */
+        private var eFileStamp: Long? = null
+
         private fun getEFile(book: Book): CbzFile = synchronized(lock) {
-            eFile?.takeIf { it.book.bookUrl == book.bookUrl } ?: run {
+            val stamp = book.fileStamp()
+            eFile?.takeIf { it.book.bookUrl == book.bookUrl && eFileStamp == stamp } ?: run {
                 eFile?.close()
+                eFileStamp = stamp
                 CbzFile(book).also { eFile = it }
             }
         }.apply { this.book = book }

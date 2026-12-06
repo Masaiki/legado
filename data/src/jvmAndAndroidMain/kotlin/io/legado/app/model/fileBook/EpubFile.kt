@@ -56,10 +56,15 @@ class EpubFile(var book: Book) {
     companion object : BaseFileBook {
         private var eFile: EpubFile? = null
 
+        /** [eFile] 建立时的文件版本戳, 见 [fileStamp]。 */
+        private var eFileStamp: Long? = null
+
         @Synchronized
         private fun getEFile(book: Book): EpubFile {
-            if (eFile == null || eFile?.book?.bookUrl != book.bookUrl) {
+            val stamp = book.fileStamp()
+            if (eFile == null || eFile?.book?.bookUrl != book.bookUrl || eFileStamp != stamp) {
                 eFile = EpubFile(book)
+                eFileStamp = stamp
                 //对于Epub文件默认不启用替换
                 //io.legado.app.data.entities.Book getUseReplaceRule
                 return eFile!!
