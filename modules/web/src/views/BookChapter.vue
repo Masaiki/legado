@@ -918,6 +918,7 @@ const promptConflictDialog = async (progress: NonNullable<typeof progressConflic
   try {
     const promptSessionToken = store.currentSessionToken()
     const promptBookUrl = store.readingBook.bookUrl
+    const promptOrigin = store.readingBook.origin || ''
     const wasReadAloudOwner = store.progressOwner === 'readAloud'
     if (wasReadAloudOwner && readAloud.isPlayingOrBuffering.value) {
       readAloud.pause()
@@ -965,9 +966,18 @@ const promptConflictDialog = async (progress: NonNullable<typeof progressConflic
       // 远端章节不在本地缓存目录时，尝试刷新一次目录再查找
       try {
         const tocRes = await API.refreshToc(store.readingBook)
-        if (tocRes.data.isSuccess && Array.isArray(tocRes.data.data) && store.readingBook.bookUrl === promptBookUrl) {
+        if (
+          tocRes.data.isSuccess &&
+          Array.isArray(tocRes.data.data) &&
+          isComponentMounted &&
+          store.readingBook.bookUrl === promptBookUrl &&
+          (store.readingBook.origin || '') === promptOrigin &&
+          store.progressConflict === progress &&
+          store.currentSessionToken() === promptSessionToken
+        ) {
           store.catalog = tocRes.data.data
-          store.catalogIdentity = `${promptBookUrl}\u0000${store.readingBook.origin || ''}`
+          store.catalogIdentity = `${promptBookUrl}\u0000${promptOrigin}`
+          store.catalogGeneration++
           remoteIndex = catalog.value.findIndex((chapter, i) => (chapter.index ?? i) === progress.durChapterIndex)
         }
       } catch {
@@ -977,6 +987,7 @@ const promptConflictDialog = async (progress: NonNullable<typeof progressConflic
     if (
       !isComponentMounted ||
       store.progressConflict !== progress ||
+      store.readingBook.bookUrl !== promptBookUrl ||
       store.currentSessionToken() !== promptSessionToken
     ) return
 
@@ -986,31 +997,53 @@ const promptConflictDialog = async (progress: NonNullable<typeof progressConflic
       return
     }
 
-    // R2-04: 目标内容真正加载并完成定位后，才调用 acceptProgressConflict 推进基准与游标
+    // R2-04: 无论滚动或朗读模式，均以正文加载定位成功作为提交点；朗读模式先停旧播、定位并提交游标与基准后再从该位置启动 TTS
     if (wasReadAloudOwner) {
-      let fellBack = false
-      let fallbackOk = false
-      await readAloud.playFromCurrentPosition(remoteIndex, progress.durChapterPos, () => {
-        fellBack = true
-        void readAloud.stop()
-      })
-      if (fellBack) {
-        fallbackOk = await getContent(remoteIndex, true, progress.durChapterPos)
-      }
-      const readAloudOk =
-        (!fellBack && readAloud.activeChapterIndex.value === remoteIndex && readAloud.status.value !== 'error') ||
-        fallbackOk
-      if (readAloudOk && isComponentMounted && store.progressConflict === progress) {
-        store.acceptProgressConflict(progress, remoteIndex)
-      } else if (!readAloudOk) {
+      await readAloud.stop(false)
+      if (
+        !isComponentMounted ||
+        store.progressConflict !== progress ||
+        store.readingBook.bookUrl !== promptBookUrl ||
+        store.currentSessionToken() !== promptSessionToken
+      ) return
+      const ok = await getContent(remoteIndex, true, progress.durChapterPos)
+      if (!ok) {
         toast.error('跳转进度加载失败，已保留当前位置')
+        return
+      }
+      if (
+        !isComponentMounted ||
+        store.progressConflict !== progress ||
+        store.readingBook.bookUrl !== promptBookUrl ||
+        store.currentSessionToken() !== promptSessionToken
+      ) return
+      store.acceptProgressConflict(progress, remoteIndex)
+      await nextTick()
+      if (
+        !isComponentMounted ||
+        store.readingBook.bookUrl !== promptBookUrl ||
+        store.currentSessionToken() !== promptSessionToken
+      ) return
+      if (effectiveMode.value === 'text') {
+        await readAloud.playFromCurrentPosition(remoteIndex, Math.abs(progress.durChapterPos), () => {
+          toast.warning('朗读启动失败，已定位到目标位置')
+        })
+        if (readAloud.status.value === 'error') {
+          toast.warning(readAloud.snapshot.value.error || '朗读启动失败，已定位到目标位置')
+        }
       }
       return
     }
 
     readAloud.cancelPendingPlayback()
     const ok = await getContent(remoteIndex, true, progress.durChapterPos)
-    if (ok && isComponentMounted && store.progressConflict === progress) {
+    if (
+      ok &&
+      isComponentMounted &&
+      store.progressConflict === progress &&
+      store.readingBook.bookUrl === promptBookUrl &&
+      store.currentSessionToken() === promptSessionToken
+    ) {
       store.acceptProgressConflict(progress, remoteIndex)
     } else if (!ok) {
       toast.error('跳转进度加载失败，已保留当前位置')
@@ -1290,10 +1323,8 @@ onMounted(async () => {
       let confirmedIdx = 0
       let confirmedPos = 0
 
-      const mapServerIndex = (rawIndex: number) => {
-        const mapped = chapters.findIndex((chapter, idx) => (chapter.index ?? idx) === rawIndex)
-        return mapped >= 0 ? mapped : 0
-      }
+      const findCatalogIndex = (rawServerIndex: number) =>
+        chapters.findIndex((chapter, idx) => (chapter.index ?? idx) === rawServerIndex)
 
       const serverBook = !isSeachBook ? await store.fetchShelfBook(book.bookUrl) : undefined
       if (!isComponentMounted || book.bookUrl !== store.readingBook.bookUrl) return
@@ -1304,17 +1335,21 @@ onMounted(async () => {
         if (!storedBookType && serverBook.type) {
           bookType.value = serverBook.type
         }
-        confirmedIdx = mapServerIndex(serverBook.durChapterIndex ?? 0)
-        confirmedPos = serverBook.durChapterPos ?? 0
+        const mapped = findCatalogIndex(serverBook.durChapterIndex ?? 0)
+        confirmedIdx = mapped >= 0 ? mapped : 0
+        confirmedPos = mapped >= 0 ? (serverBook.durChapterPos ?? 0) : 0
       } else if (shelfBook && !isSeachBook) {
-        confirmedIdx = mapServerIndex(shelfBook.durChapterIndex ?? 0)
-        confirmedPos = shelfBook.durChapterPos ?? 0
+        const mapped = findCatalogIndex(shelfBook.durChapterIndex ?? 0)
+        confirmedIdx = mapped >= 0 ? mapped : 0
+        confirmedPos = mapped >= 0 ? (shelfBook.durChapterPos ?? 0) : 0
+      } else if (serverIndexRaw !== null) {
+        // R2-06: 回退路径严格按服务端章节序号查找目录数组下标，不把服务端序号直接当下标用
+        const mapped = findCatalogIndex(Number(serverIndexRaw))
+        confirmedIdx = mapped >= 0 ? mapped : 0
+        confirmedPos = mapped >= 0 ? chapterPos : 0
       } else {
-        const resolvedIndex = serverIndexRaw !== null
-          ? chapters.findIndex((chapter, idx) => (chapter.index ?? idx) === Number(serverIndexRaw))
-          : chapterIndex
-        confirmedIdx = chapters[resolvedIndex] ? resolvedIndex : 0
-        confirmedPos = confirmedIdx === resolvedIndex ? chapterPos : 0
+        confirmedIdx = chapters[chapterIndex] ? chapterIndex : 0
+        confirmedPos = confirmedIdx === chapterIndex ? chapterPos : 0
       }
 
       // 始终以已确认书架游标建立会话，确保目录选章失败时 readingRecent 不被目标章污染，成功时可正确记为一次移动

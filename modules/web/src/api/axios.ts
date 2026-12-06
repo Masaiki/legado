@@ -12,8 +12,8 @@ interface FetchConfig {
   timeout?: number
 }
 
-/** 请求参数: RequestInit + 额外 baseURL (仅随 options 传递, URL 拼接走 defaults.baseURL) */
-type RequestOptions = RequestInit & { baseURL?: string }
+/** 请求参数: RequestInit + 额外 baseURL / timeout (URL 拼接走 defaults.baseURL) */
+type RequestOptions = RequestInit & FetchConfig
 
 interface RequestConfig extends FetchConfig {
   url: string
@@ -69,7 +69,11 @@ class FetchWrapper {
 
   async _request<T = unknown>(url: string, options: RequestOptions = {}): Promise<ApiResponse<T>> {
     const fullUrl = url.startsWith('http') ? url : this.defaults.baseURL + url
-    let req: RequestConfig = { url: fullUrl, options }
+    let req: RequestConfig = {
+      url: fullUrl,
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+      options,
+    }
 
     for (const interceptor of this._reqInterceptors) {
       if (interceptor.onFulfilled) {
@@ -80,8 +84,9 @@ class FetchWrapper {
     const controller = req.timeout && req.timeout > 0 ? new AbortController() : null
     const timer = controller ? setTimeout(() => controller.abort(), req.timeout) : null
     try {
+      const { timeout: _ignoredTimeout, baseURL: _ignoredBaseURL, ...fetchOptions } = req.options ?? {}
       const response = await fetch(req.url, {
-        ...req.options,
+        ...fetchOptions,
         ...(controller && !req.options?.signal ? { signal: controller.signal } : {}),
         headers: {
           'Content-Type': 'application/json',
@@ -113,6 +118,7 @@ class FetchWrapper {
     return this._request<T>(url, {
       method: 'GET',
       ...(config?.baseURL ? { baseURL: config.baseURL } : {}),
+      ...(config?.timeout !== undefined ? { timeout: config.timeout } : {}),
     })
   }
 
@@ -122,6 +128,7 @@ class FetchWrapper {
       body: JSON.stringify(data),
       ...(config?.keepalive ? { keepalive: true } : {}),
       ...(config?.baseURL ? { baseURL: config.baseURL } : {}),
+      ...(config?.timeout !== undefined ? { timeout: config.timeout } : {}),
     })
   }
 

@@ -273,7 +273,9 @@ describe('bookStore 进度保存与 beacon', () => {
     await store.saveBookProgress()
     await store.saveBookProgress()
     expect(save).toHaveBeenCalledTimes(3)
-    expect(store.progressSessions[JSON.stringify(['N', 'A'])].pending).toBeUndefined()
+    const session = store.progressSessions[JSON.stringify(['N', 'A'])]
+    expect(session.pendingAuto).toBeUndefined()
+    expect(session.pendingForce).toBeUndefined()
   })
 
   it('临时书（isSeachBook=true）不触发 saveBookProgress 和前台冲突检查', async () => {
@@ -319,11 +321,11 @@ describe('bookStore 进度保存与 beacon', () => {
     // 第二次调用本地落库但云失败：下一次重试仍应坚持 force，直到 cloud='uploaded'
     await store.saveBookProgress()
     expect((save.mock.calls[2][0] as SaveBody).writeMode).toBe('force')
-    expect(store.progressSessions[JSON.stringify(['N', 'A'])].pending).toBeDefined()
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])].pendingForce).toBeDefined()
 
     await store.saveBookProgress()
     expect((save.mock.calls[3][0] as SaveBody).writeMode).toBe('force')
-    expect(store.progressSessions[JSON.stringify(['N', 'A'])].pending).toBeUndefined()
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])].pendingForce).toBeUndefined()
 
     // 确认上云后的下一次新移动恢复 auto
     store.recordReadingProgress(0, 90)
@@ -346,7 +348,7 @@ describe('bookStore 进度保存与 beacon', () => {
     expect(store.readingBook.chapterIndex).toBe(0)
     expect(store.readingBook.chapterPos).toBe(20)
 
-    // 不可解冲突只抑制同时间的前台重复弹窗，不推进 base
+    // 不可解冲突只抑制同时间的前台与保存冲突重复弹窗，且始终保留写入保护（不推进 base）
     store.markUnresolvableConflict(foreign)
     expect(store.progressConflict).toBeUndefined()
     expect(store.progressSessions[JSON.stringify(['N', 'A'])].base).toBe(100)
@@ -355,6 +357,15 @@ describe('bookStore 进度保存与 beacon', () => {
     } as never)
     await store.checkForegroundProgressConflict()
     expect(store.progressConflict).toBeUndefined()
+
+    // R2-04: 继续滚动触发 POST 返回同一不可解冲突时也不得重弹同一弹窗，且 base 仍保持 100
+    vi.spyOn(API, 'saveBookProgress').mockResolvedValueOnce({
+      data: { isSuccess: true, data: { status: 'conflict', progress: foreign } },
+    } as never)
+    store.recordReadingProgress(0, 40)
+    await store.saveBookProgress()
+    expect(store.progressConflict).toBeUndefined()
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])].base).toBe(100)
   })
 
   it('POST 持续失败而 GET 恢复时，回前台仍能检查远端冲突；重开会话后丢弃旧请求', async () => {
@@ -395,5 +406,148 @@ describe('bookStore 进度保存与 beacon', () => {
     })
     await pendingCheck
     expect(store.progressConflict).toBeUndefined()
+  })
+
+  it('R2-10: 5s 书架单行查询透传 AbortSignal 并在超时后中止请求', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = setup()
+      let capturedSignal: AbortSignal | undefined
+      vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+        capturedSignal = init?.signal as AbortSignal | undefined
+        return new Promise((_resolve, reject) => {
+          capturedSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        })
+      })
+      const pending = store.fetchShelfBook('u')
+      expect(capturedSignal).toBeInstanceOf(AbortSignal)
+      expect(capturedSignal?.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(5000)
+      await expect(pending).resolves.toBeUndefined()
+      expect(capturedSignal?.aborted).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('R2-10: 迟到的旧同书前台查询响应先校验代次，不得把新书架缓存回退为旧位置', async () => {
+    const store = setup()
+    store.shelf = [{
+      bookUrl: 'u', name: 'N', author: 'A', durChapterIndex: 0, durChapterPos: 10, durChapterTime: 100,
+    }] as never
+    let reply!: (value: never) => void
+    vi.spyOn(API, 'getBookShelf').mockReturnValueOnce(new Promise(resolve => { reply = resolve }))
+    const checking = store.checkForegroundProgressConflict()
+    store.setReadingBook({ ...store.readingBook, chapterPos: 120 }, 400)
+    store.updateShelfProgress({
+      name: 'N', author: 'A', durChapterIndex: 0, durChapterPos: 120, durChapterTime: 400,
+    }, 'u')
+    reply({
+      data: {
+        isSuccess: true,
+        data: [{
+          bookUrl: 'u', name: 'N', author: 'A', durChapterIndex: 0, durChapterPos: 20, durChapterTime: 200,
+        }],
+      },
+    } as never)
+    await checking
+    expect(store.progressConflict).toBeUndefined()
+    expect(store.readingBook.chapterPos).toBe(120)
+    expect(store.shelf[0].durChapterPos).toBe(120)
+  })
+
+  it('R2-05(3): 正常无须上传返回的 cloud=skipped 不滞留待发快照', async () => {
+    const store = setup()
+    const spy = vi.spyOn(API, 'saveBookProgress').mockImplementation(async body => ({
+      data: { isSuccess: true, errorMsg: '', data: { status: 'saved', progress: body, cloud: 'skipped' } },
+    }) as never)
+    vi.spyOn(API, 'getBookShelf').mockResolvedValue({
+      data: {
+        isSuccess: true,
+        data: [{
+          bookUrl: 'u', name: 'N', author: 'A', durChapterIndex: 0, durChapterPos: 20, durChapterTime: 100,
+        }],
+      },
+    } as never)
+    store.recordReadingProgress(0, 20)
+    await store.saveBookProgress()
+    await store.checkForegroundProgressConflict()
+    await store.saveBookProgress()
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('R2-05(1): force 仅绑定用户确认的快照，后续新移动按 auto 排队写入', async () => {
+    const store = setup()
+    store.recordReadingProgress(0, 10)
+    const spy = vi.spyOn(API, 'saveBookProgress')
+      .mockRejectedValueOnce(new Error('mock network outage'))
+      .mockImplementation(async body => okResponse(body as BookProgress) as never)
+    await store.keepProgressConflict({
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 50, durChapterTime: 200,
+    })
+    store.recordReadingProgress(1, 10)
+    await store.saveBookProgress()
+    expect(spy).toHaveBeenCalledTimes(3)
+    expect(spy.mock.calls[0][0]).toMatchObject({ bookUrl: 'u', durChapterIndex: 0, durChapterPos: 10, writeMode: 'force' })
+    expect(spy.mock.calls[1][0]).toMatchObject({ bookUrl: 'u', durChapterIndex: 0, durChapterPos: 10, writeMode: 'force' })
+    expect(spy.mock.calls[2][0]).toMatchObject({ bookUrl: 'u', durChapterIndex: 1, durChapterPos: 10, writeMode: 'auto' })
+  })
+
+  it('R2-05(2): 重开同本书保留未完成 force 意图；换源或移出重加同名书绝不继承 force', async () => {
+    const store = setup()
+    store.recordReadingProgress(0, 10)
+    const spy = vi.spyOn(API, 'saveBookProgress')
+      .mockRejectedValueOnce(new Error('mock network outage'))
+      .mockImplementation(async body => okResponse(body as BookProgress) as never)
+    await store.keepProgressConflict({
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 50, durChapterTime: 200,
+    })
+
+    // 同 bookUrl 重开（即使服务端基准更新）仍保留未落地的 force 快照并重发
+    store.setReadingBook({ ...store.readingBook, chapterIndex: 1, chapterPos: 50 }, 250)
+    await store.saveBookProgress()
+    expect(spy).toHaveBeenCalledTimes(2)
+    expect(spy.mock.calls[1][0]).toMatchObject({ bookUrl: 'u', durChapterIndex: 0, durChapterPos: 10, writeMode: 'force' })
+
+    // 更换到同名异源 replacement-source：绝不继承原书 force 快照
+    const spy2 = vi.spyOn(API, 'saveBookProgress')
+      .mockRejectedValueOnce(new Error('mock network outage'))
+      .mockImplementation(async body => okResponse(body as BookProgress) as never)
+    store.setReadingBook({ bookUrl: 'u', name: 'N', author: 'A', chapterIndex: 0, chapterPos: 10 } as never, 100)
+    await store.keepProgressConflict({
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 50, durChapterTime: 200,
+    })
+    store.setReadingBook({
+      bookUrl: 'replacement-source', name: 'N', author: 'A', chapterIndex: 1, chapterPos: 30,
+    } as never, 100)
+    await store.saveBookProgress()
+    expect(spy2).toHaveBeenCalledTimes(1)
+
+    // 移出后重新入架同 URL 同名书也不继承 force
+    store.setReadingBook({ bookUrl: 'u', name: 'N', author: 'A', chapterIndex: 0, chapterPos: 10 } as never, 100)
+    await store.keepProgressConflict({
+      name: 'N', author: 'A', durChapterIndex: 1, durChapterPos: 50, durChapterTime: 200,
+    })
+    store.removeShelfBook('u', 'N', 'A')
+    store.upsertShelfBook({ bookUrl: 'u', name: 'N', author: 'A', durChapterIndex: 0, durChapterPos: 0 } as never)
+    expect(store.progressSessions[JSON.stringify(['N', 'A'])]).toBeUndefined()
+  })
+
+  it('R2-10 / R2-04: upsertShelfBook 立即更新书架成员，acceptProgressConflict 原子提交游标与基准', () => {
+    const store = useBookStore()
+    store.upsertShelfBook({ bookUrl: 'added-1', name: '新书', author: '作者', durChapterIndex: 0, durChapterPos: 0, durChapterTime: 10 } as never)
+    expect(store.shelf.some(b => b.bookUrl === 'added-1')).toBe(true)
+
+    store.catalog = [{ index: 0, title: 'Ch0' }, { index: 5, title: 'Ch5' }] as BookChapter[]
+    store.setReadingBook({ bookUrl: 'added-1', name: '新书', author: '作者', chapterIndex: 0, chapterPos: 0 } as never, 10)
+    const remote: BookProgress = {
+      name: '新书', author: '作者', durChapterIndex: 5, durChapterPos: 88, durChapterTime: 500, durChapterTitle: 'Ch5',
+    }
+    store.progressSessions[JSON.stringify(['新书', '作者'])].conflict = remote
+    store.acceptProgressConflict(remote, 1)
+    expect(store.readingBook.chapterIndex).toBe(1)
+    expect(store.readingBook.chapterPos).toBe(88)
+    expect(store.progressConflict).toBeUndefined()
+    expect(store.progressSessions[JSON.stringify(['新书', '作者'])].base).toBe(500)
   })
 })

@@ -61,6 +61,12 @@ const textChapters = [
   },
 ]
 
+const sparseChapters = [
+  { index: 0, title: '序卷一', paragraphs: textChapters[0].paragraphs },
+  { index: 5, title: '第五卷', paragraphs: textChapters[1].paragraphs },
+  { index: 12, title: '稀疏终章', paragraphs: textChapters[2].paragraphs },
+]
+
 function createStatefulMockServer() {
   const shelf = [
     {
@@ -76,6 +82,20 @@ function createStatefulMockServer() {
       durChapterTitle: textChapters[0].title,
       latestChapterTitle: textChapters[2].title,
       totalChapterNum: textChapters.length,
+    },
+    {
+      bookUrl: 'mock://book/sparse-toc',
+      name: '稀疏目录小说',
+      author: '稀疏作者',
+      origin: 'mock-text',
+      originName: '测试源A',
+      type: 8,
+      durChapterIndex: 12,
+      durChapterPos: 0,
+      durChapterTime: 1700000000000,
+      durChapterTitle: sparseChapters[2].title,
+      latestChapterTitle: sparseChapters[2].title,
+      totalChapterNum: sparseChapters.length,
     },
     {
       bookUrl: 'mock://book/comic',
@@ -176,7 +196,13 @@ function createStatefulMockServer() {
         sendJson({ isSuccess: false, errorMsg: '模拟书架失败', data: null }, 500)
         return
       }
-      sendJson({ isSuccess: true, errorMsg: '', data: shelf })
+      // R2-10: 对齐 Core 真实合同：传入 bookUrl 时仅返回单行数组
+      const requested = reqUrl.searchParams.get('bookUrl')
+      sendJson({
+        isSuccess: true,
+        errorMsg: '',
+        data: requested ? shelf.filter((b) => b.bookUrl === requested) : shelf,
+      })
       return
     }
     if (
@@ -216,7 +242,12 @@ function createStatefulMockServer() {
       return
     }
     if (pathname === '/deleteBook') {
-      await readBody()
+      const raw = await readBody()
+      try {
+        const incoming = JSON.parse(raw)
+        const idx = shelf.findIndex((b) => b.bookUrl === incoming.bookUrl)
+        if (idx >= 0) shelf.splice(idx, 1)
+      } catch {}
       sendJson({ isSuccess: true, errorMsg: '', data: '' })
       return
     }
@@ -227,6 +258,21 @@ function createStatefulMockServer() {
           isSuccess: true,
           errorMsg: '',
           data: [{ index: 0, title: '第一话', url: `${bookUrl}/0`, isVolume: false, baseUrl: bookUrl, bookUrl }],
+        })
+        return
+      }
+      if (bookUrl === 'mock://book/sparse-toc') {
+        sendJson({
+          isSuccess: true,
+          errorMsg: '',
+          data: sparseChapters.map((c) => ({
+            index: c.index,
+            title: c.title,
+            url: `${bookUrl}/ch/${c.index}`,
+            isVolume: false,
+            baseUrl: bookUrl,
+            bookUrl,
+          })),
         })
         return
       }
@@ -257,7 +303,9 @@ function createStatefulMockServer() {
         sendJson({ isSuccess: true, errorMsg: '', data: imgs })
         return
       }
-      const chap = textChapters[idx]
+      const chap = bookUrl === 'mock://book/sparse-toc'
+        ? sparseChapters.find((c) => c.index === idx)
+        : textChapters[idx]
       if (!chap) {
         sendJson({ isSuccess: false, errorMsg: '章节不存在', data: null }, 404)
         return
@@ -443,7 +491,38 @@ async function main() {
   const consoleErrors = []
   page.on('pageerror', (err) => consoleErrors.push(err.message))
 
+  let failChapterRouteShelfOnce = false
+  await page.route('**/getBookshelf*', async (route) => {
+    if (failChapterRouteShelfOnce && page.url().includes('#/chapter')) {
+      failChapterRouteShelfOnce = false
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ isSuccess: false, errorMsg: '模拟阅读路由书架失败', data: null }),
+      })
+      return
+    }
+    await route.continue()
+  })
+
   try {
+    // 0. R2-10: 单行 /getBookshelf?bookUrl=... 返回下，放入书架后按钮立即可变为「移出书架」并可立即移出
+    await page.goto(`${baseUrl}/#/search`, { waitUntil: 'networkidle' })
+    await page.locator('input').first().fill('新发现小说')
+    await page.locator('input').first().press('Enter')
+    await page.getByText('新发现小说', { exact: true }).first().click()
+    await page.waitForURL(/#\/book-info/)
+    const shelfBtn = page.locator('.shelf-btn')
+    assert.equal((await shelfBtn.textContent())?.trim(), '放入书架')
+    await shelfBtn.click()
+    await page.getByText('已放入书架', { exact: true }).waitFor()
+    await page.waitForFunction(() => !document.querySelector('.shelf-btn')?.disabled)
+    assert.ok(mock.shelf.some((b) => b.bookUrl === 'mock://book/new-online'), 'Book must exist on server shelf')
+    assert.equal((await shelfBtn.textContent())?.trim(), '移出书架', 'Button must immediately flip to 移出书架 on single-row response')
+    await shelfBtn.click()
+    await page.getByText('已从书架移出', { exact: true }).waitFor()
+    assert.ok(!mock.shelf.some((b) => b.bookUrl === 'mock://book/new-online'), 'Book should be removable immediately after adding')
+
     // 1. 新加书不误报冲突（从搜索添加新书、开书滚动保存不弹冲突框）
     await page.goto(`${baseUrl}/#/search`, { waitUntil: 'networkidle' })
     await page.locator('input').first().fill('新发现小说')
@@ -581,15 +660,17 @@ async function main() {
     await page.locator('.action-cell').filter({ hasText: '目录' }).click()
     await page.waitForSelector('.catalog-dialog-mask')
     const savesBeforeCatalogJump = mock.savedProgressRequests.length
-    mock.setFailNextShelfOnce(true)
+    // 限定仅拦截阅读路由（#/chapter）发出的书架查询，避免被详情页消费
+    failChapterRouteShelfOnce = true
     await page.locator('.catalog-dialog-mask').getByText('第二章 渡口', { exact: true }).click()
     await page.waitForURL(/#\/chapter/)
     await page.waitForFunction(() => document.querySelector('.title')?.textContent?.includes('第二章 渡口'))
     await page.waitForTimeout(300)
+    assert.equal(failChapterRouteShelfOnce, false, 'Chapter route bookshelf GET fault must actually be hit')
     const catalogJumpSaves = mock.savedProgressRequests.slice(savesBeforeCatalogJump)
     assert.ok(
       catalogJumpSaves.some((r) => r.name === '测试文字小说' && r.durChapterIndex === 1),
-      'Catalog chapter selection must still save chapter 1 even when bookshelf query fails',
+      'Catalog chapter selection must still save chapter 1 even when chapter-route bookshelf query fails',
     )
 
     // (b) 从详情目录选第 3 章打开但第 3 章正文失败，readingRecent 不得被未加载的第 3 章污染
@@ -607,6 +688,33 @@ async function main() {
       recentAfterCatalogFail.chapterIndex,
       1,
       'Failed catalog open must keep confirmed chapter 1 in readingRecent instead of chapter 2',
+    )
+    mock.setFailChapterIndex(null)
+
+    // (c) R2-06: 非连续章节序号目录（index=[0, 5, 12], 已确认在第 2 项 index=12）：
+    // 在无 shelf 缓存 + 阅读页 GET 失败回退且目标章（第 1 项 index=5）失败时，readingRecent 必须按序号 12 定位到数组下标 2
+    await page.evaluate(() => {
+      sessionStorage.setItem('bookUrl', 'mock://book/sparse-toc')
+      sessionStorage.setItem('bookName', '稀疏目录小说')
+      sessionStorage.setItem('bookAuthor', '稀疏作者')
+      sessionStorage.setItem('chapterIndex', '2')
+      sessionStorage.setItem('serverChapterIndex', '12')
+      sessionStorage.setItem('explicitChapterTarget', '1')
+      sessionStorage.setItem('targetChapterIndex', '1')
+      sessionStorage.setItem('chapterPos', '0')
+      sessionStorage.setItem('isSeachBook', 'false')
+      sessionStorage.setItem('bookOrigin', 'mock-text')
+    })
+    failChapterRouteShelfOnce = true
+    mock.setFailChapterIndex(5)
+    await page.goto(`${baseUrl}/?ts=sparse#/chapter?bookUrl=${encodeURIComponent('mock://book/sparse-toc')}`, { waitUntil: 'networkidle' })
+    await page.waitForTimeout(350)
+    assert.equal(failChapterRouteShelfOnce, false, 'Sparse catalog route bookshelf GET fault must be hit')
+    const recentAfterSparseFail = await page.evaluate(() => JSON.parse(localStorage.getItem('readingRecent') || '{}'))
+    assert.equal(
+      recentAfterSparseFail.chapterIndex,
+      2,
+      'Sparse non-contiguous catalog fallback must map serverChapterIndex=12 to array index 2 (not 12 or 0)',
     )
     mock.setFailChapterIndex(null)
 

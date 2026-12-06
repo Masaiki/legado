@@ -47,6 +47,7 @@ const saveReadConfig = (config: webReadConfig) =>
   ajax.post<LeagdoApiResponse<unknown>>('saveReadConfig', config)
 
 export type GuardedBookProgress = BookProgress & {
+  bookUrl?: string
   baseDurChapterTime: number
   writeMode: 'auto' | 'force'
 }
@@ -58,7 +59,7 @@ export type SaveBookProgressResult = {
 }
 
 const saveBookProgress = (bookProgress: GuardedBookProgress, keepalive = false) =>
-  ajax.post<LeagdoApiResponse<SaveBookProgressResult | ''>>('saveBookProgress', bookProgress, { keepalive })
+  ajax.post<LeagdoApiResponse<SaveBookProgressResult | ''>>('saveBookProgress', bookProgress, { keepalive, timeout: 8000 })
 
 // 不用 navigator.sendBeacon：iOS Safari 的 beacon 不带已缓存的 Basic Auth（测试网关实测全部 401）。
 // pagehide 的兜底走 keepalive fetch，保留同源凭据，不等待结果。

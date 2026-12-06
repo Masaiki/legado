@@ -30,18 +30,27 @@ let webReadConfigLoadedDate: Date | undefined
 
 type ProgressOwner = 'scroll' | 'readAloud'
 
+type PendingProgress = {
+  bookUrl: string
+  snapshot: BookProgress
+}
+
 type ProgressSession = {
+  bookUrl: string
   token: number
   base: number
   cursor?: { index: number; pos: number }
-  pending?: BookProgress
-  pendingWriteMode?: 'auto' | 'force'
+  pendingForce?: PendingProgress
+  pendingAuto?: PendingProgress
   conflict?: BookProgress
   ignoredUnresolvableTime?: number
   beaconTime?: number
   // beacon 拿不到响应：记下最近发出的快照，服务端回报的"较新进度"若正是其中之一，即本页自己的写入
   beacons?: BookProgress[]
 }
+
+const isConflictSuppressed = (session: ProgressSession, progress: BookProgress) =>
+  progress.durChapterTime <= Math.max(session.base, session.ignoredUnresolvableTime ?? 0)
 
 let nextSessionToken = 0
 
@@ -211,9 +220,55 @@ export const useBookStore = defineStore('book', {
       console.log(`书籍${name}: 当前书源目录已更新`)
       return data
     },
-    async fetchShelfBook(bookUrl: string): Promise<Book | undefined> {
+    upsertShelfBook(book: Book) {
+      const hadShelfEntry = this.shelf.some(b => b.bookUrl === book.bookUrl) ||
+        (this.shelfGroupCache['all']?.some(b => b.bookUrl === book.bookUrl) ?? false)
+      const applyToList = (list: Book[]): Book[] => {
+        const idx = list.findIndex(b => b.bookUrl === book.bookUrl)
+        if (idx >= 0) {
+          const next = [...list]
+          next[idx] = { ...next[idx], ...book }
+          return next
+        }
+        return [book, ...list]
+      }
+      this.shelf = applyToList(this.shelf)
+      if (this.shelfGroupCache['all']) {
+        this.shelfGroupCache['all'] = applyToList(this.shelfGroupCache['all'])
+      }
+      const groupKey = String(book.group ?? 0)
+      if (this.shelfGroupCache[groupKey]) {
+        this.shelfGroupCache[groupKey] = applyToList(this.shelfGroupCache[groupKey])
+      }
+      if (!hadShelfEntry) {
+        // 新书或移出后重新入架的同名书：清理残留会话，不继承旧书的 pendingForce
+        const key = progressKey(book.name, book.author)
+        if (this.progressSessions[key]) {
+          delete this.progressSessions[key]
+        }
+      }
+    },
+    removeShelfBook(bookUrl: string, name?: string, author?: string) {
+      this.shelf = this.shelf.filter(b => b.bookUrl !== bookUrl)
+      for (const groupKey of Object.keys(this.shelfGroupCache)) {
+        this.shelfGroupCache[groupKey] = this.shelfGroupCache[groupKey].filter(b => b.bookUrl !== bookUrl)
+      }
+      if (name !== undefined) {
+        const key = progressKey(name, author)
+        const session = this.progressSessions[key]
+        if (session && session.bookUrl === bookUrl) {
+          delete this.progressSessions[key]
+        }
+      } else {
+        for (const [k, s] of Object.entries(this.progressSessions)) {
+          if (s.bookUrl === bookUrl) delete this.progressSessions[k]
+        }
+      }
+    },
+    async fetchShelfBook(bookUrl: string, shouldApply?: () => boolean): Promise<Book | undefined> {
       try {
         const resp = await API.getBookShelf(undefined, bookUrl, 5000)
+        if (shouldApply && !shouldApply()) return undefined
         const { isSuccess, data } = resp.data
         if (isSuccess !== true || !Array.isArray(data)) return undefined
         if (data.length > 1) {
@@ -221,6 +276,11 @@ export const useBookStore = defineStore('book', {
         }
         const found = data.find(b => b.bookUrl === bookUrl)
         if (found) {
+          const existing = this.shelf.find(b => b.bookUrl === bookUrl) ??
+            this.shelfGroupCache['all']?.find(b => b.bookUrl === bookUrl)
+          if (existing && (found.durChapterTime ?? 0) < (existing.durChapterTime ?? 0)) {
+            return undefined
+          }
           this.updateShelfProgress(found, bookUrl)
         }
         return found
@@ -239,17 +299,23 @@ export const useBookStore = defineStore('book', {
       const cursor = { index: readingBook.chapterIndex, pos: readingBook.chapterPos }
       const token = ++nextSessionToken
       const session = this.progressSessions[key]
-      if (session) {
+      if (session && session.bookUrl === readingBook.bookUrl) {
         session.token = token
         if (baseDurChapterTime > session.base) {
           session.base = baseDurChapterTime
-          session.pending = undefined
-          session.pendingWriteMode = undefined
         }
+        // 重开同本书时保留未送达的 pendingForce，清理旧游标 pendingAuto
+        session.pendingAuto = undefined
         session.conflict = undefined
         session.cursor = cursor
       } else {
-        this.progressSessions[key] = { token, base: baseDurChapterTime, cursor }
+        // 换书或同书换源（bookUrl 改变）：清理旧源会话，绝不继承 pendingForce
+        this.progressSessions[key] = {
+          bookUrl: readingBook.bookUrl,
+          token,
+          base: baseDurChapterTime,
+          cursor,
+        }
       }
     },
     currentSessionToken(): number | undefined {
@@ -262,8 +328,8 @@ export const useBookStore = defineStore('book', {
       if (owner === 'readAloud') {
         const { name, author } = this.readingBook
         const session = this.progressSessions[progressKey(name, author)]
-        if (session?.pending) {
-          session.pending = undefined
+        if (session?.pendingAuto) {
+          session.pendingAuto = undefined
           session.cursor = undefined
         }
       }
@@ -285,25 +351,36 @@ export const useBookStore = defineStore('book', {
       book.chapterPos = pos
       if (session.cursor && samePosition(session.cursor.index, session.cursor.pos, index, pos)) return
       session.cursor = { index, pos }
-      session.pending = {
-        name: book.name,
-        author: book.author,
-        durChapterIndex: chapter.index ?? index,
-        durChapterPos: pos,
-        durChapterTitle: chapter.title,
-        durChapterTime: Math.max(Date.now(), session.base + 1, (session.pending?.durChapterTime ?? 0) + 1),
+      // force 仅属于点击「留在这里」时确认的快照，后续任何阅读移动均按 auto 排队
+      session.pendingAuto = {
+        bookUrl: book.bookUrl,
+        snapshot: {
+          name: book.name,
+          author: book.author,
+          durChapterIndex: chapter.index ?? index,
+          durChapterPos: pos,
+          durChapterTitle: chapter.title,
+          durChapterTime: Math.max(
+            Date.now(),
+            session.base + 1,
+            (session.pendingAuto?.snapshot.durChapterTime ?? 0) + 1,
+            (session.pendingForce?.snapshot.durChapterTime ?? 0) + 1,
+          ),
+        },
       }
-      session.pendingWriteMode = session.pendingWriteMode === 'force' ? 'force' : 'auto'
     },
     acceptProgressConflict(progress: BookProgress, index: number) {
       const session = this.progressSessions[progressKey(progress.name, progress.author)]
       if (!session?.conflict) return
+      const pos = Math.abs(progress.durChapterPos)
       session.base = Math.max(session.base, progress.durChapterTime)
       sessionStorage.setItem('baseDurChapterTime', String(session.base))
-      session.cursor = { index, pos: Math.abs(progress.durChapterPos) }
+      session.cursor = { index, pos }
+      this.readingBook.chapterIndex = index
+      this.readingBook.chapterPos = pos
       session.conflict = undefined
-      session.pending = undefined
-      session.pendingWriteMode = undefined
+      session.pendingAuto = undefined
+      session.pendingForce = undefined
       this.updateShelfProgress(progress, this.readingBook.bookUrl)
     },
     clearProgressConflict(progress?: BookProgress) {
@@ -340,18 +417,22 @@ export const useBookStore = defineStore('book', {
         Date.now(),
         session.base + 1,
         conflictProgress.durChapterTime + 1,
-        (session.pending?.durChapterTime ?? 0) + 1,
+        (session.pendingForce?.snapshot.durChapterTime ?? 0) + 1,
+        (session.pendingAuto?.snapshot.durChapterTime ?? 0) + 1,
       )
       session.cursor = { index: this.readingBook.chapterIndex, pos: durChapterPos }
-      session.pending = {
-        name,
-        author,
-        durChapterIndex,
-        durChapterPos,
-        durChapterTitle: chapter?.title ?? conflictProgress.durChapterTitle,
-        durChapterTime: forcedTime,
+      session.pendingAuto = undefined
+      session.pendingForce = {
+        bookUrl,
+        snapshot: {
+          name,
+          author,
+          durChapterIndex,
+          durChapterPos,
+          durChapterTitle: chapter?.title ?? conflictProgress.durChapterTitle,
+          durChapterTime: forcedTime,
+        },
       }
-      session.pendingWriteMode = 'force'
       await this.saveBookProgress('force')
     },
     async checkForegroundProgressConflict(): Promise<void> {
@@ -362,7 +443,7 @@ export const useBookStore = defineStore('book', {
       if (!session || session.conflict) return
       const requestToken = session.token
 
-      if (session.pending || progressSaves.has(key)) {
+      if (session.pendingForce || session.pendingAuto || progressSaves.has(key)) {
         await this.saveBookProgress()
       }
       if (
@@ -371,7 +452,10 @@ export const useBookStore = defineStore('book', {
         session.conflict
       ) return
 
-      const serverBook = await this.fetchShelfBook(bookUrl)
+      const serverBook = await this.fetchShelfBook(
+        bookUrl,
+        () => this.readingBook.bookUrl === bookUrl && this.progressSessions[key]?.token === requestToken && !session.conflict,
+      )
       if (
         !serverBook ||
         this.readingBook.bookUrl !== bookUrl ||
@@ -380,9 +464,6 @@ export const useBookStore = defineStore('book', {
       ) return
 
       const serverTime = serverBook.durChapterTime ?? 0
-      const baseline = Math.max(session.base, session.ignoredUnresolvableTime ?? 0)
-      if (serverTime <= baseline) return
-
       const serverProgress: BookProgress = {
         name: serverBook.name,
         author: serverBook.author ?? '',
@@ -391,6 +472,7 @@ export const useBookStore = defineStore('book', {
         durChapterTime: serverTime,
         durChapterTitle: serverBook.durChapterTitle,
       }
+      if (isConflictSuppressed(session, serverProgress)) return
       if (session.beacons?.some(b => sameProgress(b, serverProgress))) {
         session.base = Math.max(session.base, serverTime)
         sessionStorage.setItem('baseDurChapterTime', String(session.base))
@@ -464,24 +546,31 @@ export const useBookStore = defineStore('book', {
       if (isSeachBook) return
       const key = progressKey(name, author)
       const session = this.progressSessions[key]
-      if (writeMode === 'force' && session) {
-        session.pendingWriteMode = 'force'
+      if (!session) return
+      if (session.pendingForce && session.pendingForce.bookUrl !== bookUrl) {
+        session.pendingForce = undefined
+      }
+      if (session.pendingAuto && session.pendingAuto.bookUrl !== bookUrl) {
+        session.pendingAuto = undefined
       }
       const queued = progressSaves.get(key)
       if (queued) {
-        if ((writeMode ?? session?.pendingWriteMode) !== 'force') return queued
+        if ((writeMode ?? (session.pendingForce ? 'force' : 'auto')) !== 'force') return queued
         await queued.catch(() => {})
       }
-      if (!session?.pending || session.conflict) return
+      if ((!session.pendingForce && !session.pendingAuto) || session.conflict) return
       const requestToken = session.token
       const save = async () => {
         let base = session.base
-        while (session.pending && !session.conflict && session.token === requestToken) {
-          const snapshot = session.pending
-          const mode = session.pendingWriteMode ?? 'auto'
+        while ((session.pendingForce || session.pendingAuto) && !session.conflict && session.token === requestToken) {
+          const isForce = Boolean(session.pendingForce)
+          const entry = isForce ? session.pendingForce! : session.pendingAuto!
+          const snapshot = entry.snapshot
+          const mode: 'auto' | 'force' = isForce ? 'force' : 'auto'
           try {
             const { data } = await API.saveBookProgress({
               ...snapshot,
+              bookUrl: entry.bookUrl,
               baseDurChapterTime: base,
               writeMode: mode,
             }, document.visibilityState === 'hidden')
@@ -494,8 +583,12 @@ export const useBookStore = defineStore('book', {
                 base = newer.durChapterTime
                 continue
               }
-              session.pending = undefined
-              session.pendingWriteMode = undefined
+              if (isForce) session.pendingForce = undefined
+              else session.pendingAuto = undefined
+              // R2-04: 统一 GET 与 POST 的不可解冲突抑制，保留写入保护（不推进 base、不重弹同一提示）
+              if (newer && isConflictSuppressed(session, newer)) {
+                return
+              }
               session.conflict = newer
               return
             }
@@ -506,21 +599,22 @@ export const useBookStore = defineStore('book', {
               sessionStorage.setItem('baseDurChapterTime', String(session.base))
             }
             this.updateShelfProgress(saved, bookUrl)
-            if (cloudStatus === 'skipped' || cloudStatus === 'failed') {
-              // R2-05: 本地落库但云写入失败/跳过，保留待上云快照与覆盖意图，不在原地丢掉同步
-              if (session.pending === snapshot) {
-                session.pending = saved
-                session.pendingWriteMode = mode
-                if (mode === 'force' && document.visibilityState !== 'hidden') {
+            if (cloudStatus === 'failed') {
+              // R2-05: 仅云读/上传失败时保留当前快照重试；正常的 skipped（云已一致/无需上传）直接完成
+              if (isForce && session.pendingForce === entry) {
+                session.pendingForce = { bookUrl: entry.bookUrl, snapshot: saved }
+                if (document.visibilityState !== 'hidden') {
                   toast.warning('本地进度已保存，云端同步失败，将在下次操作时重试')
                 }
-                return
+              } else if (!isForce && session.pendingAuto === entry) {
+                session.pendingAuto = { bookUrl: entry.bookUrl, snapshot: saved }
               }
-            } else if (session.pending === snapshot) {
-              session.pending = undefined
-              session.pendingWriteMode = undefined
-            } else {
-              session.pendingWriteMode = 'auto'
+              return
+            }
+            if (isForce && session.pendingForce === entry) {
+              session.pendingForce = undefined
+            } else if (!isForce && session.pendingAuto === entry) {
+              session.pendingAuto = undefined
             }
           } catch (error) {
             console.warn('阅读进度保存失败', error)
@@ -535,17 +629,21 @@ export const useBookStore = defineStore('book', {
       return request
     },
     flushBookProgressBeacon() {
-      const { name, author, isSeachBook } = this.readingBook
+      const { bookUrl, name, author, isSeachBook } = this.readingBook
       if (isSeachBook) return
       const key = progressKey(name, author)
       const session = this.progressSessions[key]
-      const snapshot = session?.pending
-      if (!snapshot || session.conflict || progressSaves.has(key) ||
+      const entry = (session?.pendingForce?.bookUrl === bookUrl ? session.pendingForce : undefined) ??
+        (session?.pendingAuto?.bookUrl === bookUrl ? session.pendingAuto : undefined)
+      const snapshot = entry?.snapshot
+      if (!entry || !snapshot || !session || session.conflict || progressSaves.has(key) ||
           session.beaconTime === snapshot.durChapterTime) return
+      const mode: 'auto' | 'force' = session.pendingForce === entry ? 'force' : 'auto'
       if (API.saveBookProgressWithBeacon({
         ...snapshot,
+        bookUrl: entry.bookUrl,
         baseDurChapterTime: session.base,
-        writeMode: session.pendingWriteMode ?? 'auto',
+        writeMode: mode,
       })) {
         session.beaconTime = snapshot.durChapterTime
         session.beacons = [...(session.beacons ?? []), snapshot].slice(-MAX_TRACKED_BEACONS)
