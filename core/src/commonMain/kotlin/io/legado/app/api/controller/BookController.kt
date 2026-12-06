@@ -136,16 +136,34 @@ object BookController {
         "durChapterIndex", "durChapterPos", "durChapterTime", "durChapterTitle",
     )
 
+    /** 目录抓取抽象，默认委托 [BookChapterLoader.fetchFromSource]，测试可替换为受控桩。 */
+    internal fun interface TocFetchPort {
+        suspend fun fetchToc(book: Book, bookSource: BookSource?): List<BookChapter>
+    }
+
+    private object DefaultTocFetchPort : TocFetchPort {
+        override suspend fun fetchToc(book: Book, bookSource: BookSource?): List<BookChapter> =
+            BookChapterLoader.fetchFromSource(book, bookSource)
+    }
+
     private data class TempBookCatalog(
         val book: Book,
         val chapters: List<BookChapter>,
     )
 
+    private data class ImgBookCache(
+        val bookUrl: String,
+        val book: Book,
+        val bookSource: BookSource?,
+    )
+
+    private val NON_BLANK_IDENTITY_BOOK_KEYS = setOf("bookUrl", "name", "origin")
+
     @Volatile
     internal var cloudProgressSyncPort: CloudProgressSyncPort = DefaultCloudProgressSyncPort
 
     @Volatile
-    internal var fetchTocForTest: (suspend (Book, BookSource?) -> List<BookChapter>)? = null
+    internal var tocFetchPort: TocFetchPort = DefaultTocFetchPort
 
     private val shelfProgressMutex = Mutex()
 
@@ -165,6 +183,8 @@ object BookController {
         }
 
     private fun putTempBookCatalog(book: Book, chapters: List<BookChapter>) {
+        // R2-09: 单本超过总章数预算时直接不缓存，绝不驱逐其他有效临时书目录
+        if (chapters.size > MAX_TEMP_BOOK_CHAPTERS) return
         synchronized(tempBookCatalogsLock) {
             tempBookCatalogs.remove(book.bookUrl)
             var totalChapters = tempBookCatalogs.values.sumOf { it.chapters.size }
@@ -191,9 +211,10 @@ object BookController {
 
     internal fun resetProgressSyncStateForTest(
         port: CloudProgressSyncPort = DefaultCloudProgressSyncPort,
+        tocPort: TocFetchPort = DefaultTocFetchPort,
     ) {
         cloudProgressSyncPort = port
-        fetchTocForTest = null
+        tocFetchPort = tocPort
         lastShelfProgressSyncAt = Long.MIN_VALUE
         synchronized(bookSyncMapLock) {
             lastBookProgressSyncAt.clear()
@@ -201,9 +222,7 @@ object BookController {
         synchronized(tempBookCatalogsLock) {
             tempBookCatalogs.clear()
         }
-        lastImgBook = null
-        lastImgBookSource = null
-        lastImgBookUrl = ""
+        lastImgBookCache = null
     }
 
     /**
@@ -225,71 +244,74 @@ object BookController {
             ) {
                 return
             }
-            lastShelfProgressSyncAt = lockedNow
-            runCatching { port.syncAllShelfProgress() }.onFailure {
-                currentCoroutineContext().ensureActive()
-                AppLog.putDebug("BookController: syncShelfProgress failed: ${it.message}")
-            }
+            runCatching { port.syncAllShelfProgress() }
+                .onSuccess {
+                    lastShelfProgressSyncAt = port.currentTimeMillis()
+                }
+                .onFailure {
+                    currentCoroutineContext().ensureActive()
+                    AppLog.putDebug("BookController: syncShelfProgress failed: ${it.message}")
+                }
         }
     }
 
     /**
      * 打开目录或获取正文时按单本书拉取云端进度，仅当云端 durChapterTime 严格更新且书籍在书架时写回 DB。
+     * 同书并发查询走单书互斥复用首次结果，且仅在云读成功后登记节流时间。
      */
     private suspend fun syncBookProgressIfDue(bookUrl: String) {
         val port = cloudProgressSyncPort
         if (!port.isEnabled()) return
-        val now = port.currentTimeMillis()
-        val recentlySynced = synchronized(bookSyncMapLock) {
-            val prev = lastBookProgressSyncAt[bookUrl]
-            if (prev != null && now - prev < PROGRESS_SYNC_THROTTLE_MS) {
-                true
-            } else {
-                if (lastBookProgressSyncAt.size >= MAX_BOOK_SYNC_CACHE_SIZE) {
-                    lastBookProgressSyncAt.entries.removeAll {
-                        now - it.value >= PROGRESS_SYNC_THROTTLE_MS
-                    }
-                    if (lastBookProgressSyncAt.size >= MAX_BOOK_SYNC_CACHE_SIZE) {
-                        lastBookProgressSyncAt.clear()
-                    }
-                }
-                lastBookProgressSyncAt[bookUrl] = now
-                false
+        withKeyedLock(bookSyncLocksMonitor, bookSyncLocks, bookUrl) {
+            val now = port.currentTimeMillis()
+            val recentlySynced = synchronized(bookSyncMapLock) {
+                val prev = lastBookProgressSyncAt[bookUrl]
+                prev != null && now - prev < PROGRESS_SYNC_THROTTLE_MS
             }
-        }
-        if (recentlySynced) return
+            if (recentlySynced) return@withKeyedLock
 
-        val bookDao = AppDbProviders.get().bookDao
-        val book = bookDao.getBook(bookUrl) ?: return
-        if ((book.type and BookType.notShelf) > 0) return
+            val bookDao = AppDbProviders.get().bookDao
+            val book = bookDao.getBook(bookUrl) ?: return@withKeyedLock
+            if ((book.type and BookType.notShelf) > 0) return@withKeyedLock
 
-        val progress = runCatching { port.fetchBookProgress(book) }
-            .onFailure {
+            val remote = runCatching { port.fetchBookProgress(book) }
+            if (remote.isFailure) {
                 currentCoroutineContext().ensureActive()
-                AppLog.putDebug("BookController: fetchBookProgress failed: ${it.message}")
+                AppLog.putDebug("BookController: fetchBookProgress failed: ${remote.exceptionOrNull()?.message}")
+                return@withKeyedLock
             }
-            .getOrNull() ?: return
-        if (progress.durChapterTime <= book.durChapterTime) return
+            markBookProgressSynced(bookUrl)
+            val progress = remote.getOrNull() ?: return@withKeyedLock
+            if (progress.durChapterTime <= book.durChapterTime) return@withKeyedLock
 
-        withProgressLock(book.name, book.author) {
-            // 跨网络期间可能已有本地 saveBookProgress 写入，重查最新行再按进度列 PATCH
-            val latest = bookDao.getBook(bookUrl) ?: return@withProgressLock
-            if ((latest.type and BookType.notShelf) > 0) return@withProgressLock
-            if (progress.durChapterTime <= latest.durChapterTime) return@withProgressLock
-            bookDao.updateProgress(
-                bookUrl = latest.bookUrl,
-                durChapterIndex = progress.durChapterIndex,
-                durChapterPos = progress.durChapterPos,
-                durChapterTime = progress.durChapterTime,
-                durChapterTitle = progress.durChapterTitle,
-            )
-            bookDao.upSyncTime(latest.bookUrl, port.currentTimeMillis())
+            withProgressLock(book.name, book.author) {
+                // 跨网络期间可能已有本地 saveBookProgress 写入，重查最新行再按进度列 PATCH
+                val latest = bookDao.getBook(bookUrl) ?: return@withProgressLock
+                if ((latest.type and BookType.notShelf) > 0) return@withProgressLock
+                if (progress.durChapterTime <= latest.durChapterTime) return@withProgressLock
+                bookDao.updateProgress(
+                    bookUrl = latest.bookUrl,
+                    durChapterIndex = progress.durChapterIndex,
+                    durChapterPos = progress.durChapterPos,
+                    durChapterTime = progress.durChapterTime,
+                    durChapterTitle = progress.durChapterTitle,
+                )
+                bookDao.upSyncTime(latest.bookUrl, port.currentTimeMillis())
+            }
         }
     }
 
     private fun markBookProgressSynced(bookUrl: String) {
         val now = cloudProgressSyncPort.currentTimeMillis()
         synchronized(bookSyncMapLock) {
+            if (lastBookProgressSyncAt.size >= MAX_BOOK_SYNC_CACHE_SIZE) {
+                lastBookProgressSyncAt.entries.removeAll {
+                    now - it.value >= PROGRESS_SYNC_THROTTLE_MS
+                }
+                if (lastBookProgressSyncAt.size >= MAX_BOOK_SYNC_CACHE_SIZE) {
+                    lastBookProgressSyncAt.clear()
+                }
+            }
             lastBookProgressSyncAt[bookUrl] = now
         }
     }
@@ -412,10 +434,15 @@ object BookController {
      * 依赖 android.graphics.Bitmap + ImageProvider, 通过 [ImageControllerProvider]
      * 注入由 app 端 actual 实现 (内部缓存 book/bookSource 状态, 与原 app 端 getImg 一致)。
      */
-    /** [getImg] 上次校验通过的 bookUrl (对齐原版 BookController 的 bookUrl 缓存, 避免每张图查库)。 */
-    private var lastImgBookUrl: String = ""
-    private var lastImgBook: Book? = null
-    private var lastImgBookSource: BookSource? = null
+    /** [getImg] 上次校验通过的 bookUrl/Book/BookSource 不可变原子记录，避免每张图查库且无跨请求混配。 */
+    @Volatile
+    private var lastImgBookCache: ImgBookCache? = null
+
+    private fun invalidateImgBookCache(bookUrl: String) {
+        if (lastImgBookCache?.bookUrl == bookUrl) {
+            lastImgBookCache = null
+        }
+    }
 
     suspend fun getImg(parameters: Map<String, List<String>>): ReturnData {
         val returnData = ReturnData()
@@ -425,11 +452,12 @@ object BookController {
             ?: return returnData.setErrorMsg("图片链接为空")
         val width = parameters["width"]?.firstOrNull()?.toInt() ?: 640
         // 优先从 DB 解析，未入库则回退临时书缓存（同名异源不写 books 表），并把解析出的 Book/BookSource 透传给 provider
+        val cached = lastImgBookCache
         val book: Book
         val bookSource: BookSource?
-        if (lastImgBookUrl == bookUrl && lastImgBook != null) {
-            book = lastImgBook!!
-            bookSource = lastImgBookSource
+        if (cached != null && cached.bookUrl == bookUrl) {
+            book = cached.book
+            bookSource = cached.bookSource
         } else {
             val resolvedBook = AppDbProviders.get().bookDao.getBook(bookUrl)
                 ?: getTempBookCatalog(bookUrl)?.book
@@ -437,9 +465,7 @@ object BookController {
             val resolvedSource = if (resolvedBook.isLocal) null else {
                 AppDbProviders.get().bookSourceDao.getBookSource(resolvedBook.origin)
             }
-            lastImgBookUrl = bookUrl
-            lastImgBook = resolvedBook
-            lastImgBookSource = resolvedSource
+            lastImgBookCache = ImgBookCache(bookUrl, resolvedBook, resolvedSource)
             book = resolvedBook
             bookSource = resolvedSource
         }
@@ -479,51 +505,61 @@ object BookController {
                     return@withLock returnData.setErrorMsg("未找到对应书源,请换源")
                 }
 
+                val explicitOriginName = parameters["originName"]?.firstOrNull()
+                val explicitTocUrl = parameters["tocUrl"]?.firstOrNull()
+                val explicitCoverUrl = parameters["coverUrl"]?.firstOrNull()
+                val explicitIntro = parameters["intro"]?.firstOrNull()
+                val explicitKind = parameters["kind"]?.firstOrNull()
+                val explicitWordCount = parameters["wordCount"]?.firstOrNull()
+                val explicitVariable = parameters["variable"]?.firstOrNull()
                 val sourceChanged =
                     oldBook != null && source != null && oldBook.origin != source.bookSourceUrl
                 val book = if (oldBook == null) {
                     Book(
                         bookUrl = bookUrl,
                         origin = source!!.bookSourceUrl,
-                        originName = parameters["originName"]?.firstOrNull()
-                            ?: source.bookSourceName,
+                        originName = explicitOriginName ?: source.bookSourceName,
                         name = parameters["name"]?.firstOrNull().orEmpty(),
                         author = parameters["author"]?.firstOrNull().orEmpty(),
-                        tocUrl = parameters["tocUrl"]?.firstOrNull().orEmpty(),
+                        tocUrl = explicitTocUrl.orEmpty(),
                         type = parameters["type"]?.firstOrNull()?.toIntOrNull() ?: BookType.text,
-                        coverUrl = parameters["coverUrl"]?.firstOrNull(),
-                        intro = parameters["intro"]?.firstOrNull(),
-                        kind = parameters["kind"]?.firstOrNull(),
-                        wordCount = parameters["wordCount"]?.firstOrNull(),
-                        variable = parameters["variable"]?.firstOrNull(),
+                        coverUrl = explicitCoverUrl,
+                        intro = explicitIntro,
+                        kind = explicitKind,
+                        wordCount = explicitWordCount,
+                        variable = explicitVariable,
+                        durChapterTime = 0L,
                     ).apply { addType(BookType.notShelf) }
                 } else if (sourceChanged) {
                     val previous = oldBook
                     previous.copy(
                         origin = source.bookSourceUrl,
-                        originName = parameters["originName"]?.firstOrNull()
-                            ?: source.bookSourceName,
-                        tocUrl = parameters["tocUrl"]?.firstOrNull().orEmpty(),
-                        coverUrl = parameters["coverUrl"]?.firstOrNull() ?: previous.coverUrl,
-                        intro = parameters["intro"]?.firstOrNull() ?: previous.intro,
-                        kind = parameters["kind"]?.firstOrNull() ?: previous.kind,
-                        wordCount = parameters["wordCount"]?.firstOrNull() ?: previous.wordCount,
-                        variable = parameters["variable"]?.firstOrNull() ?: previous.variable,
+                        originName = explicitOriginName ?: source.bookSourceName,
+                        tocUrl = explicitTocUrl.orEmpty(),
+                        coverUrl = explicitCoverUrl ?: previous.coverUrl,
+                        intro = explicitIntro ?: previous.intro,
+                        kind = explicitKind ?: previous.kind,
+                        wordCount = explicitWordCount ?: previous.wordCount,
+                        variable = explicitVariable ?: previous.variable,
                     )
                 } else {
-                    oldBook
+                    oldBook.copy()
                 }
 
-                if (source != null && book.tocUrl.isBlank()) {
+                val oldTocUrlBlank = book.tocUrl.isBlank()
+                val didFetchBookInfo = source != null && oldTocUrlBlank
+                if (didFetchBookInfo) {
                     WebBook.getBookInfoAwait(source, book)
                     // Web API 以请求 url 为稳定主键；书源详情规则不得在本次请求中悄然换主键。
                     book.bookUrl = bookUrl
                 }
+                if (oldBook == null && book.name.isBlank()) {
+                    return@withLock returnData.setErrorMsg("临时书目录已失效，请重新打开")
+                }
                 val keepNotShelf = oldBook == null || (oldBook.type and BookType.notShelf) > 0
                 // 禁止复用的 Loader 在网络返回后先行写入半套 Book/chapters；由本临界区统一发布。
                 book.addType(BookType.notShelf)
-                val toc = fetchTocForTest?.invoke(book, source)
-                    ?: BookChapterLoader.fetchFromSource(book, source)
+                val toc = tocFetchPort.fetchToc(book, source)
                 if (!keepNotShelf) book.removeType(BookType.notShelf)
                 if (sourceChanged) BookStorageProviders.get().delContent(oldBook)
 
@@ -546,20 +582,68 @@ object BookController {
                             // 发布顺序为「删旧目录 → 更新 Book/origin → 插入新目录」
                             txChapterDao.delByBook(book.bookUrl)
                             if (latestDbBook != null) {
-                                // 若期间已有 saveBook 写入进度或入架，保留最新进度与在架位，不让刷目录覆盖
-                                val publishBook = if ((latestDbBook.type and BookType.notShelf) == 0) {
-                                    book.copy(
-                                        durChapterIndex = latestDbBook.durChapterIndex,
-                                        durChapterPos = latestDbBook.durChapterPos,
-                                        durChapterTime = latestDbBook.durChapterTime,
-                                        durChapterTitle = latestDbBook.durChapterTitle,
-                                        syncTime = latestDbBook.syncTime,
-                                        group = latestDbBook.group,
-                                        order = latestDbBook.order,
-                                        readConfig = latestDbBook.readConfig,
-                                    ).apply { removeType(BookType.notShelf) }
-                                } else {
-                                    book
+                                // R2-08: 以事务内最新行作底，仅更新本次目录获取实际拥有的字段，避免覆盖挂起期间 saveBook 修改的元数据
+                                val previousTotal = latestDbBook.totalChapterNum
+                                val resolvedLatestTitle = toc.lastOrNull()?.title?.takeIf { it.isNotBlank() }
+                                    ?: book.latestChapterTitle
+                                    ?: latestDbBook.latestChapterTitle
+                                val publishBook = latestDbBook.copy(
+                                    origin = if (sourceChanged) book.origin else latestDbBook.origin,
+                                    originName = if (sourceChanged) book.originName else latestDbBook.originName,
+                                    tocUrl = if (sourceChanged || (oldTocUrlBlank && book.tocUrl.isNotBlank())) {
+                                        book.tocUrl
+                                    } else {
+                                        latestDbBook.tocUrl
+                                    },
+                                    coverUrl = if (
+                                        explicitCoverUrl != null ||
+                                        (didFetchBookInfo && !book.coverUrl.isNullOrBlank() && latestDbBook.coverUrl == oldBook?.coverUrl)
+                                    ) {
+                                        book.coverUrl
+                                    } else {
+                                        latestDbBook.coverUrl
+                                    },
+                                    intro = if (
+                                        explicitIntro != null ||
+                                        (didFetchBookInfo && !book.intro.isNullOrBlank() && latestDbBook.intro == oldBook?.intro)
+                                    ) {
+                                        book.intro
+                                    } else {
+                                        latestDbBook.intro
+                                    },
+                                    kind = if (
+                                        explicitKind != null ||
+                                        (didFetchBookInfo && !book.kind.isNullOrBlank() && latestDbBook.kind == oldBook?.kind)
+                                    ) {
+                                        book.kind
+                                    } else {
+                                        latestDbBook.kind
+                                    },
+                                    wordCount = if (
+                                        explicitWordCount != null ||
+                                        (didFetchBookInfo && !book.wordCount.isNullOrBlank() && latestDbBook.wordCount == oldBook?.wordCount)
+                                    ) {
+                                        book.wordCount
+                                    } else {
+                                        latestDbBook.wordCount
+                                    },
+                                    variable = if (
+                                        explicitVariable != null ||
+                                        ((sourceChanged || didFetchBookInfo) && !book.variable.isNullOrBlank() && latestDbBook.variable == oldBook?.variable)
+                                    ) {
+                                        book.variable
+                                    } else {
+                                        latestDbBook.variable
+                                    },
+                                    latestChapterTitle = resolvedLatestTitle,
+                                    latestChapterTime = if (toc.size > previousTotal) book.latestChapterTime else latestDbBook.latestChapterTime,
+                                    lastCheckTime = book.lastCheckTime,
+                                    lastCheckCount = if (toc.size > previousTotal) toc.size - previousTotal else 0,
+                                    totalChapterNum = if (toc.isNotEmpty()) toc.size else previousTotal,
+                                ).also { updated ->
+                                    if ((latestDbBook.type and BookType.notShelf) == 0) {
+                                        updated.removeType(BookType.notShelf)
+                                    }
                                 }
                                 txBookDao.update(publishBook)
                             } else {
@@ -569,10 +653,7 @@ object BookController {
                         }
                     }
                 }
-                if (lastImgBookUrl == book.bookUrl) {
-                    lastImgBook = book
-                    lastImgBookSource = source
-                }
+                invalidateImgBookCache(book.bookUrl)
                 return@withLock returnData.setData(toc)
             } catch (e: Exception) {
                 return@withLock returnData.setErrorMsg(e.message ?: "refresh toc error")
@@ -632,7 +713,10 @@ object BookController {
                 AppDbProviders.get().bookDao.getBook(bookUrl) == null && getTempBookCatalog(bookUrl) == null
             }
             if (missingEverywhere) {
-                // 临时书目录缓存被淘汰或服务重启后，自动按请求参数重建目录，避免正在阅读的标签页报“未找到”
+                // R2-09: 真实正文请求不传 name 等目录凭据时，缓存淘汰/重启后绝不写半残 books 行
+                if (parameters["name"]?.firstOrNull().isNullOrBlank()) {
+                    return ReturnData().setErrorMsg("临时书目录已失效，请重新打开")
+                }
                 refreshToc(parameters)
             }
         }
@@ -666,7 +750,8 @@ object BookController {
                 ?: tempEntry?.chapters?.getOrNull(index)
         }
         if (book == null || chapter == null) {
-            return returnData.setErrorMsg("未找到")
+            val missingTempCatalog = book == null && parameters["name"]?.firstOrNull().isNullOrBlank()
+            return returnData.setErrorMsg(if (missingTempCatalog) "临时书目录已失效，请重新打开" else "未找到")
         }
         val refresh = parameters["refresh"]?.firstOrNull()?.toBoolean() == true ||
             parameters["reParse"]?.firstOrNull()?.toBoolean() == true
@@ -827,7 +912,8 @@ object BookController {
                 baseMap[key] = value
                 continue
             }
-            if (key in NON_BLANK_BOOK_STRING_KEYS && value is JsonPrimitive && value.isString && value.content.isBlank()) {
+            val protectedBlankKeys = if (isExistingNotShelf) NON_BLANK_BOOK_STRING_KEYS else NON_BLANK_IDENTITY_BOOK_KEYS
+            if (key in protectedBlankKeys && value is JsonPrimitive && value.isString && value.content.isBlank()) {
                 val existingVal = (baseMap[key] as? JsonPrimitive)?.content
                 if (!existingVal.isNullOrBlank()) continue
             }
@@ -870,6 +956,8 @@ object BookController {
         // C5 + D1: 云端预读取放在事务与锁之外，避免长网络 I/O 阻塞数据库写锁
         val preAddingToShelf = preExisting == null || preNotShelf != null
         val preUnread = preCandidate.durChapterIndex == 0 && abs(preCandidate.durChapterPos.toLong()) == 0L
+        val preCloudName = preCandidate.name
+        val preCloudAuthor = preCandidate.author
         val port = cloudProgressSyncPort
         var cloudResult: Result<BookProgress?>? = null
         if (preAddingToShelf && preUnread && port.isEnabled()) {
@@ -881,11 +969,10 @@ object BookController {
             cloudResult = res
         }
 
-        return withProgressLock(preCandidate.name, preCandidate.author) {
+        return withProgressLock(preCloudName, preCloudAuthor) {
             val appDb = AppDbProviders.get()
             var rejectMsg: String? = null
             var adoptedCloud = false
-            var savedResult: Book? = null
             appDb.runInTransactionSuspending {
                 val txDao = appDb.bookDao
                 val latestExisting = txDao.getBook(parsed.bookUrl)
@@ -904,10 +991,14 @@ object BookController {
                     txDao.delete(conflictByName)
                 }
 
+                // R2-01: 采用预读云进度前校验最终书名作者与预读时一致，不一致则丢弃预读结果
+                val effectiveCloudResult = cloudResult?.takeIf {
+                    saved.name == preCloudName && saved.author == preCloudAuthor
+                }
                 val isAddingToShelf = latestExisting == null || latestNotShelf != null
                 val isUnread = saved.durChapterIndex == 0 && abs(saved.durChapterPos.toLong()) == 0L
                 if (isAddingToShelf && isUnread) {
-                    val cloud = cloudResult?.getOrNull()
+                    val cloud = effectiveCloudResult?.getOrNull()
                     if (cloud != null) {
                         saved.durChapterIndex = cloud.durChapterIndex
                         saved.durChapterPos = cloud.durChapterPos
@@ -915,9 +1006,9 @@ object BookController {
                         saved.durChapterTitle = cloud.durChapterTitle
                         saved.syncTime = port.currentTimeMillis()
                         adoptedCloud = true
-                    } else if (!hasExplicitTime) {
-                        // 云端明确无记录时记录入架时间；若云端未开启或读取失败，保持 0L 未读语义，防止恢复后误压过云端旧进度
-                        saved.durChapterTime = if (cloudResult?.isSuccess == true) port.currentTimeMillis() else 0L
+                    } else {
+                        // C5 / R2-12: 未读 0/0 入架忽略请求自带占位 durChapterTime；仅云端确认无记录才写当前时间，否则归 0L 防恢复后压过云端旧进度
+                        saved.durChapterTime = if (effectiveCloudResult?.isSuccess == true) port.currentTimeMillis() else 0L
                         saved.syncTime = 0L
                     }
                 } else if (isAddingToShelf && !hasExplicitTime && !hasAnyProgressField && latestNotShelf == null) {
@@ -935,7 +1026,6 @@ object BookController {
                         chapterDao.insert(*cachedTemp.chapters.toTypedArray())
                     }
                 }
-                savedResult = saved
             }
             rejectMsg?.let { msg ->
                 return@withProgressLock returnData.setErrorMsg(msg)
@@ -944,9 +1034,7 @@ object BookController {
             if (adoptedCloud) {
                 markBookProgressSynced(parsed.bookUrl)
             }
-            if (lastImgBookUrl == parsed.bookUrl && savedResult != null) {
-                lastImgBook = savedResult
-            }
+            invalidateImgBookCache(parsed.bookUrl)
             returnData.setData("")
         }
     }
@@ -965,11 +1053,7 @@ object BookController {
             val bookDao = AppDbProviders.get().bookDao
             val stored = bookDao.getBook(book.bookUrl)
             bookDao.delete(book)
-            if (lastImgBookUrl == book.bookUrl) {
-                lastImgBook = null
-                lastImgBookSource = null
-                lastImgBookUrl = ""
-            }
+            invalidateImgBookCache(book.bookUrl)
             book.addType(BookType.notShelf)
             // 本地书与原生下架同口径: 清路径记忆与应用私有的章节缓存/封面, 不删源文件。
             // 否则同名重新导入 (bookUrl 不变) 会读到旧文件留下的章节缓存。
@@ -995,6 +1079,10 @@ object BookController {
         val baseField = fields?.get("baseDurChapterTime")
         val base = (baseField as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
         val force = (fields?.get("writeMode") as? JsonPrimitive)?.content == "force"
+        val requestedBookUrl = (fields?.get("bookUrl") as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.content
+            ?.takeIf { it.isNotBlank() }
         if (baseField != null && (base == null || base < 0)) {
             return response.setErrorMsg("baseDurChapterTime 格式不对")
         }
@@ -1014,6 +1102,9 @@ object BookController {
                 publishWebProgress(progress)
                 return@withProgressLock response.setData("")
             }
+            if (requestedBookUrl != null && book.bookUrl != requestedBookUrl) {
+                return@withProgressLock response.setErrorMsg("书籍来源已变更，请重新打开")
+            }
 
             val port = cloudProgressSyncPort
             val enabled = port.isEnabled()
@@ -1025,7 +1116,11 @@ object BookController {
                 ?: return@withProgressLock response.setErrorMsg("未找到书籍")
             val local = BookProgress(latest)
             val observed = listOfNotNull(local, cloud)
-            val cloudStatus = if (enabled) "skipped" else "disabled"
+            val cloudReadStatus = when {
+                !enabled -> "disabled"
+                remote?.isFailure == true -> "failed"
+                else -> "skipped"
+            }
             if (!force) {
                 val conflicts = observed.filter {
                     it.durChapterTime > base && !isSameReadingPosition(it, progress)
@@ -1035,17 +1130,23 @@ object BookController {
                         mapOf(
                             "status" to "conflict",
                             "progress" to conflicts.maxBy { it.durChapterTime },
-                            "cloud" to cloudStatus,
+                            "cloud" to cloudReadStatus,
                         )
                     )
                 }
             }
 
-            // C1 / C2: 未发生真实位移且非 force 时保留原有时间，仅在云端缺记录或本地严格更新且位置不同时补传
+            // C1 / C2 / R2-05: 未发生真实位移且无需更新本地 force 时间时保留原时间；同一 force 重试幂等不累加时间
             val movedFromLocal = !isSameReadingPosition(local, progress)
-            if (!force && !movedFromLocal) {
+            val needsForceWrite = force && (
+                movedFromLocal ||
+                    progress.durChapterTime > local.durChapterTime ||
+                    (cloud != null && !isSameReadingPosition(cloud, local) && local.durChapterTime <= cloud.durChapterTime)
+                )
+            if ((!force && !movedFromLocal) || (force && !needsForceWrite)) {
                 val uploadStatus = when {
-                    !enabled || remote?.isFailure == true -> cloudStatus
+                    !enabled -> "disabled"
+                    remote?.isFailure == true -> "failed"
                     cloud == null || (local.durChapterTime > cloud.durChapterTime && !isSameReadingPosition(cloud, local)) -> {
                         if (port.uploadBookProgress(local)) {
                             dao.upSyncTime(latest.bookUrl, port.currentTimeMillis())
@@ -1057,6 +1158,7 @@ object BookController {
                     }
                     else -> "skipped"
                 }
+                if (force) publishWebProgress(local)
                 return@withProgressLock response.setData(
                     mapOf("status" to "saved", "progress" to local, "cloud" to uploadStatus)
                 )
@@ -1069,7 +1171,8 @@ object BookController {
                     cloud?.durChapterTime?.plus(1) ?: 0L,
                 )
             } else {
-                maxOf(progress.durChapterTime, local.durChapterTime)
+                // R2-07: auto 接受真实移动时必须严格前进，避免同时间戳导致另一设备无法发现更新
+                maxOf(progress.durChapterTime, local.durChapterTime + 1)
             }
             val effectiveProgress = progress.copy(durChapterTime = effectiveTime)
 
@@ -1084,7 +1187,8 @@ object BookController {
                 cloud == null ||
                 (effectiveProgress.durChapterTime > cloud.durChapterTime && !isSameReadingPosition(cloud, effectiveProgress))
             val uploadStatus = when {
-                !enabled || remote?.isFailure == true -> cloudStatus
+                !enabled -> "disabled"
+                remote?.isFailure == true -> "failed"
                 !shouldUploadToCloud -> "skipped"
                 port.uploadBookProgress(effectiveProgress) -> {
                     dao.upSyncTime(latest.bookUrl, port.currentTimeMillis())
@@ -1098,24 +1202,33 @@ object BookController {
         }
     }
 
-    private class ProgressLock(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private class KeyedLock<K>(val mutex: Mutex = Mutex(), var users: Int = 0)
 
     private val progressLocksMonitor = SynchronizedObject()
-    private val progressLocks = mutableMapOf<Pair<String, String>, ProgressLock>()
+    private val progressLocks = mutableMapOf<Pair<String, String>, KeyedLock<Pair<String, String>>>()
+    private val bookSyncLocksMonitor = SynchronizedObject()
+    private val bookSyncLocks = mutableMapOf<String, KeyedLock<String>>()
 
-    private suspend fun <T> withProgressLock(name: String, author: String, action: suspend () -> T): T {
-        val key = name to author
-        val lock = synchronized(progressLocksMonitor) {
-            progressLocks.getOrPut(key) { ProgressLock() }.also { it.users++ }
+    private suspend fun <K, T> withKeyedLock(
+        monitor: SynchronizedObject,
+        map: MutableMap<K, KeyedLock<K>>,
+        key: K,
+        action: suspend () -> T,
+    ): T {
+        val lock = synchronized(monitor) {
+            map.getOrPut(key) { KeyedLock() }.also { it.users++ }
         }
         try {
             return lock.mutex.withLock { action() }
         } finally {
-            synchronized(progressLocksMonitor) {
-                if (--lock.users == 0) progressLocks.remove(key)
+            synchronized(monitor) {
+                if (--lock.users == 0) map.remove(key)
             }
         }
     }
+
+    private suspend fun <T> withProgressLock(name: String, author: String, action: suspend () -> T): T =
+        withKeyedLock(progressLocksMonitor, progressLocks, name to author, action)
 
     private fun publishWebProgress(progress: BookProgress) {
         val reader = ReadBookStateProviders.getOrNull()
