@@ -1,9 +1,17 @@
 package io.legado.app.ui.book.manga
 
+import io.legado.app.data.entities.BookChapter
+import io.legado.app.data.entities.BookProgress
 import io.legado.app.ui.book.manga.entities.BaseMangaPage
 import io.legado.app.ui.book.manga.entities.MangaPage
 import io.legado.app.ui.book.manga.entities.ReaderLoading
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -21,6 +29,35 @@ import org.junit.Test
  * - F5（页号按真实图片数归一）金样：[MangaJumpIndexTest]。
  */
 class MangaPositionRequestTest {
+
+    @Test
+    fun `同章书签接管时作废在途云查询和已显示的冲突`() {
+        val scope = CoroutineScope(Job())
+        val reader = MangaReaderViewModelShared(scope, object : MangaImageExtractor {
+            override fun flowImages(bookChapter: BookChapter, content: String) = emptyFlow<String>()
+        })
+        try {
+            // 固定目录与在途响应，使此测试无需真的联网下载章节。
+            val fields = MangaReaderViewModelShared::class.java
+            @Suppress("UNCHECKED_CAST")
+            val chapters = fields.getDeclaredField("_chapterList").apply { isAccessible = true }
+                .get(reader) as MutableStateFlow<List<BookChapter>>
+            chapters.value = listOf(BookChapter(bookUrl = BOOK, url = "chapter", index = 0))
+            @Suppress("UNCHECKED_CAST")
+            val conflict = fields.getDeclaredField("_progressConflict").apply { isAccessible = true }
+                .get(reader) as MutableStateFlow<BookProgress?>
+            conflict.value = BookProgress("书", "", 0, 7, 100, null)
+            val query = Job()
+            fields.getDeclaredField("cloudProgressJob").apply { isAccessible = true }.set(reader, query)
+
+            assertTrue(reader.openChapter(0, 3))
+            assertFalse(query.isActive)
+            assertNull(reader.progressConflict.value)
+            assertEquals(3, reader.durChapterPos.value)
+        } finally {
+            scope.cancel()
+        }
+    }
 
     /** 三章 items：前章 1 图、当前章 3 图（带标题条）、后章 1 图。下标: 0=前章图, 1=标题条, 2..4=当前章图, 5=后章图 */
     private fun items(): List<BaseMangaPage> {

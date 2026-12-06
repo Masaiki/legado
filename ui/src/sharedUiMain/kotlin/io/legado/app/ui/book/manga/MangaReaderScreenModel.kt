@@ -698,6 +698,7 @@ class MangaReaderScreenModel : ScreenModel {
         // 同内容无定位不触, 同代 re-effect 不撤销进行中的已收请求
         shared.progressGate().withLockBlocking {
             if (locateIndex != null || acceptedContentKey != key) {
+                shared.dismissSyncProgressLocked()
                 shared.tocRequestGeneration = tocGeneration
             }
         }

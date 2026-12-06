@@ -1213,11 +1213,11 @@ class ReaderScreenModel(
                     ) {
                         readBook.saveCurrentBookProgress()
                     }
-                    viewModel.loadChapter(
-                        locateIndex,
-                        chapterPos = locatePos.takeIf { request.chapterIndex != null },
-                        keepScrollOffset = false,
-                    )
+                    if (request.chapterIndex != null) {
+                        viewModel.openChapter(locateIndex, locatePos ?: 0, success = { viewModel.uploadProgress() })
+                    } else {
+                        viewModel.loadChapter(locateIndex, chapterPos = null, keepScrollOffset = false)
+                    }
                     // 本波装载期间后到的同内容定位: 以最新一次为准补施加
                     if (request.routeKey != null) applyPendingLocate()
                 }
@@ -1469,7 +1469,7 @@ class ReaderScreenModel(
         // 与装载一起进 VM, 由装载任务在装载前落位; 直调 loadChapter 会丢这条语义。
         // 页内选章是最新接纳者: 与提交事务同一门禁排序, 使在飞目录选章 handoff 请求失权
         readBook.progressGate().withLockBlocking { readBook.tocRequestGeneration = null }
-        viewModel.openChapter(index, durChapterPos = pos ?: 0)
+        viewModel.openChapter(index, durChapterPos = pos ?: 0, success = { viewModel.uploadProgress() })
     }
 
     override fun onPreRemoved() {

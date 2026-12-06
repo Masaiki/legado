@@ -210,9 +210,7 @@ fun AudioPlayRoute(
         }
     }
 
-    // 退出音频页: 落库进度 + 通知书架刷新 (对齐阅读器/视频/漫画行为, 回归 2026-08)。
-    // 挂本页 Lifecycle 的"在栈期间" (STARTED): 出栈才落库, 被压栈 (进书源编辑等) 不落。
-    // saveRead 内部会发 UP_BOOKSHELF 让书架重启分组流强制重查 durChapterTime
+    // 退出可见期时保存并同步进度，重新可见时查云端；首次开书由装载入口负责。
     OnRouteLifecycle(
         minState = Lifecycle.State.RESUMED,
         onEnter = screenModel::syncProgressOnResume,
@@ -644,7 +642,7 @@ fun AudioPlayRoute(
                         // 来源参数忽略: 播放器内面板不经 Toc payload 回传
                         if (index in 0..<AudioPlayShared.simulatedChapterSize) {
                             panelKind = null
-                            AudioPlayShared.skipTo(index, 0)
+                            screenModel.selectChapter(index, 0, restart = true)
                         }
                     },
                 )
@@ -704,9 +702,7 @@ fun AudioPlayRoute(
                         }
                         val previous = BookProgress(b)
                         b.toggleBookshelfCore(inBookshelf = false, chapters = AudioPlayShared.chapterList)
-                        val adopted = BookProgress(b)
-                        if (!adopted.sameReadingPosition(previous)) AudioPlayShared.setProgress(adopted)
-                        AudioPlayShared.inBookshelf = true
+                        AudioPlayShared.finishShelfEntry(b, previous)
                     }
                     navigator.pop(RouteResultPayload.Ok)
                 }
@@ -743,12 +739,12 @@ fun AudioPlayRoute(
                 showTocDialog = false
                 when {
                     index != AudioPlayShared.durChapterIndex ->
-                        AudioPlayShared.skipTo(index, pos)
+                        screenModel.selectChapter(index, pos)
 
                     pos > 0 && pos != AudioPlayShared.durChapterPos ->
-                        AudioPlayShared.adjustProgress(pos)
+                        screenModel.selectChapter(index, pos)
 
-                    pos == 0 -> AudioPlayShared.skipTo(index)
+                    pos == 0 -> screenModel.selectChapter(index, pos, restart = true)
                 }
             },
             onDismiss = { showTocDialog = false },

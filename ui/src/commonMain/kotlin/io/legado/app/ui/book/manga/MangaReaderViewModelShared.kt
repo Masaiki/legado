@@ -450,7 +450,6 @@ class MangaReaderViewModelShared(
         }
     }
 
-    /** 已触发过云进度拉取的 bookUrl：每本书打开只拉一次 (原版 initManga 仅入口同步一次)。 */
     private var cloudProgressJob: Job? = null
     private val _progressConflict = MutableStateFlow<BookProgress?>(null)
     val progressConflict = _progressConflict.asStateFlow()
@@ -667,7 +666,11 @@ class MangaReaderViewModelShared(
         sameKey: BookContentKey?,
     ): SelectionCommitResult = ChapterProgressStore.commitChapterSelection(
         progressWriteGate,
-        isLatestRequest = { generation == null || tocRequestGeneration == generation },
+        isLatestRequest = {
+            val isLatest = generation == null || tocRequestGeneration == generation
+            if (isLatest) dismissSyncProgressLocked()
+            isLatest
+        },
         isRealSameChapter = {
             if (sameKey == null || !isPublishedSameChapter(sameKey, index)) {
                 null
@@ -1126,6 +1129,7 @@ class MangaReaderViewModelShared(
                 curMangaChapter?.chapter?.let { acceptLoadedChapterLocked(it) }
                     ?: run { activeChapterUrl = null }
                 // 章/页确实变更后才换代: 拒绝路径不得使在途保存票据过期
+                dismissSyncProgressLocked()
                 progressWriteGate.markStateChangedLocked()
                 true
             } else {
@@ -1179,6 +1183,7 @@ class MangaReaderViewModelShared(
                 curMangaChapter?.chapter?.let { acceptLoadedChapterLocked(it) }
                     ?: run { activeChapterUrl = null }
                 // 章/页确实变更后才换代: 拒绝路径不得使在途保存票据过期
+                dismissSyncProgressLocked()
                 progressWriteGate.markStateChangedLocked()
                 true
             } else {
@@ -1343,6 +1348,7 @@ class MangaReaderViewModelShared(
      * (口径同 [io.legado.app.ui.book.read.ReadBookViewModelShared.onLeaveReader])。
      */
     fun onLeave() {
+        dismissSyncProgress()
         ReadTimeRecorder.end(ReadTimeRecorder.Source.MANGA)
         // 书/章/位置在调用时固定: 退出期间换书(或被新初始化接管)也不会把旧进度写到新书上
         val snapshot = takeProgressSnapshot()
@@ -1365,22 +1371,30 @@ class MangaReaderViewModelShared(
     }
 
     private fun pullCloudProgress(book: Book) {
-        cloudProgressJob?.cancel()
         if (book.isNotShelf || !AppConfigProviders.get().syncBookProgress) return
-        cloudProgressJob = contentScope.launch {
-            mangaContent.first { it?.curFinish == true }
-            if (_book.value !== book) return@launch
-            AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
-                val snapshot = takeProgressSnapshot()
-                if (snapshot?.book === book && cloud.belongsTo(book)) {
-                    val local = BookProgress(book).copy(
-                        durChapterIndex = snapshot.durChapterIndex,
-                        durChapterPos = snapshot.durChapterPos,
-                    )
-                    if (cloud.isNewerReadingProgressThan(local)) _progressConflict.value = cloud
-                }
-            })
+        val job = progressWriteGate.withLockBlocking {
+            if (_book.value !== book) return@withLockBlocking null
+            cloudProgressJob?.cancel()
+            contentScope.launch(start = CoroutineStart.LAZY) {
+                val query = coroutineContext[Job] ?: return@launch
+                mangaContent.first { it?.curFinish == true }
+                AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
+                    val snapshot = takeProgressSnapshot()
+                    if (snapshot?.book === book && cloud.belongsTo(book)) {
+                        val local = BookProgress(book).copy(
+                            durChapterIndex = snapshot.durChapterIndex,
+                            durChapterPos = snapshot.durChapterPos,
+                        )
+                        progressWriteGate.withLockBlocking {
+                            if (cloudProgressJob === query && query.isActive &&
+                                _book.value === book && cloud.isNewerReadingProgressThan(local)
+                            ) _progressConflict.value = cloud
+                        }
+                    }
+                })
+            }.also { cloudProgressJob = it }
         }
+        job?.start()
     }
 
     fun confirmSyncProgress(progress: BookProgress): Boolean {
@@ -1407,7 +1421,12 @@ class MangaReaderViewModelShared(
     }
 
     fun dismissSyncProgress() {
+        progressWriteGate.withLockBlocking { dismissSyncProgressLocked() }
+    }
+
+    internal fun dismissSyncProgressLocked() {
         cloudProgressJob?.cancel()
+        cloudProgressJob = null
         _progressConflict.value = null
     }
 
@@ -1620,6 +1639,8 @@ class MangaReaderViewModelShared(
                     // 页内选章是最新接纳者: 与提交事务同一门禁排序, 使在飞目录选章 handoff 请求失权
                     tocRequestGeneration = null
                 }
+                dismissSyncProgressLocked()
+                lastShownChapterUrl = null
                 activeChapterUrl = null
                 _loadState.value = ChapterLoadState.Loading
                 _durChapterIndex.value = index
@@ -1627,8 +1648,12 @@ class MangaReaderViewModelShared(
                 claimed = true
             }
             if (!claimed) return false
-            saveRead()
             loadContent()
+            val generation = _generation.value
+            contentScope.launch {
+                mangaContent.first { it?.generation == generation && it.curFinish }
+                if (_generation.value == generation && _durChapterIndex.value == index) saveAndUploadProgress()
+            }
             return true
         }
         return false

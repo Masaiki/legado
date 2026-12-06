@@ -47,6 +47,7 @@ import io.legado.app.utils.systemCurrentTimeMillis
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -482,7 +483,7 @@ class VideoPlayViewModelShared(
     private fun resetForNewContent(direct: VideoPlayTarget.Direct?, epoch: Int) {
         progressWriteGate.withStateBlocking {
         curBook = null
-        dismissSyncProgress()
+        dismissSyncProgressLocked()
         curBookSource = null
         directTarget = direct
         chapterList = null
@@ -586,10 +587,11 @@ class VideoPlayViewModelShared(
         val seekMs = latestLocate?.chapterPos?.coerceAtLeast(0)?.toLong()
             ?: publishedResult.book.durChapterPos.coerceAtLeast(0).toLong()
         loadChapter(targetIndex, persistProgress || latestLocate != null, seekPositionMs = seekMs,
+            overridePos = latestLocate?.chapterPos,
             requestIsCurrent = { routeLocateIsCurrent(latestLocate) },
             expectedContentEpoch = epoch)
         if (latestLocate == null && startChapterIndex == null && contentEpoch == epoch) {
-            pullCloudProgress(publishedResult.book, targetIndex)
+            pullCloudProgress(publishedResult.book)
         }
     }
 
@@ -615,8 +617,7 @@ class VideoPlayViewModelShared(
         if (chapters.isNullOrEmpty() || locate.chapterIndex !in chapters.indices) return
         loadChapter(
             locate.chapterIndex,
-            persistProgress = false,
-            seekPositionMs = locate.chapterPos.toLong(),
+            seekPositionMs = locate.chapterPos.coerceAtLeast(0).toLong(),
             clearTocRequest = expectedGeneration == null,
             overrideBook = book,
             overridePos = locate.chapterPos,
@@ -873,6 +874,9 @@ class VideoPlayViewModelShared(
             overrideBook?.let { target ->
                 if (curBook !== target) return@withStateBlocking
                 applyChapterOverrideLocked(target, index, overridePos ?: seekPositionMs.toInt())
+            }
+            if (clearTocRequest || overrideBook != null || selectionGeneration != null) {
+                dismissSyncProgressLocked()
             }
             if (clearTocRequest) tocRequestGeneration = null
             // 直接章节选择接管 provider 后续；目录已就绪，不重启目录装载。
@@ -1560,16 +1564,24 @@ class VideoPlayViewModelShared(
     private val _progressConflict = MutableStateFlow<BookProgress?>(null)
     val progressConflict = _progressConflict.asStateFlow()
 
-    private fun pullCloudProgress(book: Book, index: Int) {
-        cloudProgressJob?.cancel()
+    private fun pullCloudProgress(book: Book) {
         if (book.isNotShelf) return
-        cloudProgressJob = contentScope.launch {
-            AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
-                if (curBook === book && _curChapterIndex.value == index && cloud.belongsTo(book) &&
-                    cloud.durChapterIndex in chapterList.orEmpty().indices
-                ) _progressConflict.value = cloud
-            })
+        val job = progressWriteGate.withLockBlocking {
+            if (curBook !== book) return@withLockBlocking null
+            cloudProgressJob?.cancel()
+            contentScope.launch(start = CoroutineStart.LAZY) {
+                val query = coroutineContext[Job] ?: return@launch
+                AppWebDavShared.syncProgress(book, onNewProgress = { cloud ->
+                    // 卷头顺延仍属同一次装载；显式新选择在 owner 门禁内作废本次查询。
+                    progressWriteGate.withLockBlocking {
+                        if (cloudProgressJob === query && query.isActive && curBook === book &&
+                            cloud.belongsTo(book) && cloud.durChapterIndex in chapterList.orEmpty().indices
+                        ) _progressConflict.value = cloud
+                    }
+                })
+            }.also { cloudProgressJob = it }
         }
+        job?.start()
     }
 
     fun confirmSyncProgress(progress: BookProgress) {
@@ -1597,7 +1609,12 @@ class VideoPlayViewModelShared(
     }
 
     fun dismissSyncProgress() {
+        progressWriteGate.withLockBlocking { dismissSyncProgressLocked() }
+    }
+
+    private fun dismissSyncProgressLocked() {
         cloudProgressJob?.cancel()
+        cloudProgressJob = null
         _progressConflict.value = null
     }
 
@@ -1606,7 +1623,7 @@ class VideoPlayViewModelShared(
         if (isDirect) return
         val book = curBook
         ReadTimeRecorder.start(ReadTimeRecorder.Source.VIDEO, book?.name ?: "")
-        if (syncProgress && book != null && activeChapterUrl != null) pullCloudProgress(book, _curChapterIndex.value)
+        if (syncProgress && book != null && activeChapterUrl != null) pullCloudProgress(book)
     }
 
     /**

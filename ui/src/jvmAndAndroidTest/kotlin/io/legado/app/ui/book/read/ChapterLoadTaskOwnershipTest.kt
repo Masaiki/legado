@@ -1,5 +1,20 @@
 package io.legado.app.ui.book.read
 
+import io.legado.app.data.AppDbProviders
+import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookChapter
+import io.legado.app.data.entities.BookProgress
+import io.legado.app.data.entities.ReplaceRule
+import io.legado.app.data.registerTempTestDb
+import io.legado.app.help.book.ContentProcessorAccessor
+import io.legado.app.help.book.ContentProcessorProviders
+import io.legado.app.help.config.AppConfigAccessor
+import io.legado.app.help.config.AppConfigProviders
+import io.legado.app.model.AudioPlayCommander
+import io.legado.app.model.AudioPlayCommanders
+import io.legado.app.model.AudioPlayShared
+import io.legado.app.model.audio.AudioPlayRequest
+import io.legado.app.ui.root.BookContentKey
 import io.legado.app.model.chapter.ChapterLoadingGuard
 import io.legado.app.model.chapter.ChapterWindowSlot
 import io.legado.app.model.chapter.chapterWindowSlotOf
@@ -8,15 +23,18 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.lang.reflect.Proxy
 
 /**
  * 章节装载任务的所有权契约（F7 保偏移 / F8 完成回调的公共机制）。
@@ -199,5 +217,132 @@ class ChapterLoadTaskOwnershipTest {
         finish.complete(Unit)
         job.join()
         assertNull(guard.currentJob(2))
+    }
+}
+
+/** 音频选择由实际媒体 READY 接纳，测试直接驱动 owner 并读取真实 Room 进度行。 */
+class AudioProgressOwnershipTest {
+    @Test
+    fun `云端跳转等目标就绪并保存云端时间 负数位置归一且拒绝负章号`() = runBlocking {
+        withAudioBook { book, chapters, calls, saved, awaitSaved ->
+            val cloud = BookProgress(book).copy(
+                durChapterIndex = 1, durChapterPos = -900, durChapterTime = Long.MAX_VALUE / 2,
+            )
+            AudioPlayShared.setProgress(cloud.copy(durChapterIndex = -1))
+            assertTrue(calls.isEmpty())
+
+            AudioPlayShared.setProgress(cloud)
+            assertEquals(900, AudioPlayShared.durChapterPos)
+            assertEquals(1, calls.count { it == "loadPlayUrl" })
+            AudioPlayShared.onSessionReady(requestFor(book, chapters[0]))
+            assertEquals(0, saved().durChapterIndex)
+
+            AudioPlayShared.onSessionReady(requestFor(book, chapters[1]))
+            val accepted = awaitSaved(1, 900)
+            assertEquals(cloud.durChapterTime, accepted.durChapterTime)
+
+            val sameChapter = cloud.copy(durChapterPos = -450, durChapterTime = cloud.durChapterTime + 1)
+            AudioPlayShared.setProgress(sameChapter)
+            assertEquals(450, AudioPlayShared.durChapterPos)
+            assertEquals(1, calls.count { it == "loadPlayUrl" })
+            assertEquals(sameChapter.durChapterTime, awaitSaved(1, 450).durChapterTime)
+
+            assertTrue(AudioPlayShared.locateProgress(1, 500))
+            assertTrue(awaitSaved(1, 500).durChapterTime > sameChapter.durChapterTime)
+        }
+    }
+
+    @Test
+    fun `书签目标还未就绪时按装载处理 入架采用云位置后退休旧会话`() = runBlocking {
+        withAudioBook { book, chapters, calls, saved, awaitSaved ->
+            assertTrue(AudioPlayShared.locateProgress(0, 120))
+            assertEquals(1, calls.count { it == "loadPlayUrl" })
+            assertEquals(0, saved().durChapterPos)
+            AudioPlayShared.onSessionReady(requestFor(book, chapters[0]))
+            assertTrue(awaitSaved(0, 120).durChapterTime > 0)
+
+            val beforeShelving = BookProgress(book)
+            book.durChapterIndex = 1
+            book.durChapterPos = 500
+            AppDbProviders.get().bookDao.update(book)
+            calls.clear()
+            AudioPlayShared.finishShelfEntry(book, beforeShelving)
+            assertEquals(listOf("stop"), calls)
+            AudioPlayShared.onSessionReady(requestFor(book, chapters[0]))
+            assertNull(AudioPlayShared.progressSnapshot())
+            assertEquals(1, saved().durChapterIndex)
+            assertEquals(500, saved().durChapterPos)
+        }
+    }
+
+    private fun requestFor(book: Book, chapter: BookChapter) = AudioPlayRequest(
+        id = AudioPlayShared.nextAttemptId(),
+        book = book,
+        bookSource = null,
+        chapter = chapter,
+        bookKey = BookContentKey(book.bookUrl, book.origin),
+        chapterUrl = chapter.url,
+        url = chapter.url,
+        positionMs = AudioPlayShared.durChapterPos,
+    )
+
+    private suspend fun withAudioBook(
+        check: suspend (Book, List<BookChapter>, MutableList<String>, suspend () -> Book, suspend (Int, Int) -> Book) -> Unit,
+    ) {
+        val driver = registerTempTestDb("legado-audio-progress")
+        val dao = driver.appDatabase.bookDao
+        val calls = mutableListOf<String>()
+        val audioImpl = AudioPlayCommanders::class.java.getDeclaredField("impl").apply { isAccessible = true }
+        val contentImpl = ContentProcessorProviders::class.java.getDeclaredField("impl").apply { isAccessible = true }
+        val configImpl = AppConfigProviders::class.java.getDeclaredField("impl").apply { isAccessible = true }
+        val previousAudio = audioImpl.get(null)
+        val previousContent = contentImpl.get(null)
+        val previousConfig = configImpl.get(null)
+        try {
+            val commander = Proxy.newProxyInstance(
+                AudioPlayCommander::class.java.classLoader, arrayOf(AudioPlayCommander::class.java),
+            ) { _, method, _ ->
+                calls += method.name
+                null
+            } as AudioPlayCommander
+            AudioPlayCommanders.register(commander)
+            AppConfigProviders.register(Proxy.newProxyInstance(
+                AppConfigAccessor::class.java.classLoader, arrayOf(AppConfigAccessor::class.java),
+            ) { _, method, _ ->
+                when (method.name) {
+                    "getChineseConverterType" -> 0
+                    "getSyncBookProgress" -> false
+                    else -> error("Unexpected config call: ${method.name}")
+                }
+            } as AppConfigAccessor)
+            ContentProcessorProviders.register(object : ContentProcessorAccessor {
+                override fun getTitleReplaceRules(book: Book): List<ReplaceRule> = emptyList()
+                override fun getContent(book: Book, chapter: BookChapter, content: String, useReplace: Boolean) = content
+                override fun upReplaceRules() = Unit
+            })
+            val book = Book(bookUrl = "test://audio").apply { config.useReplaceRule = false }
+            val chapters = (0..1).map { BookChapter(bookUrl = book.bookUrl, url = "test://chapter/$it", index = it) }
+            dao.insert(book)
+            driver.appDatabase.bookChapterDao.insert(*chapters.toTypedArray())
+            AudioPlayShared.resetData(
+                book, null, loadedChapterList = chapters,
+                acceptKey = BookContentKey(book.bookUrl, book.origin), resolveChapter = false,
+            )
+            calls.clear()
+            check(book, chapters, calls, { checkNotNull(dao.getBook(book.bookUrl)) }) { index, pos ->
+                val stored = withTimeout(5_000L) {
+                    dao.flowAll().first { books ->
+                        books.any { it.bookUrl == book.bookUrl && it.durChapterIndex == index && it.durChapterPos == pos }
+                    }.first { it.bookUrl == book.bookUrl }
+                }
+                AudioPlayShared.progressGate().withLock { stored }
+            }
+        } finally {
+            AudioPlayShared.beginDirectContent("test://audio-cleanup", null)
+            audioImpl.set(null, previousAudio)
+            contentImpl.set(null, previousContent)
+            configImpl.set(null, previousConfig)
+            driver.close()
+        }
     }
 }

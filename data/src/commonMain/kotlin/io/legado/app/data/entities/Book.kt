@@ -114,7 +114,7 @@ data class Book(
     // 当前阅读的进度(首行字符的索引位置)
     @ColumnInfo(defaultValue = "0")
     var durChapterPos: Int = 0,
-    // 最近一次阅读书籍的时间(打开正文的时间)
+    // 阅读位置最后一次实际变化的时间
     @ColumnInfo(defaultValue = "0")
     var durChapterTime: Long = 0L,
     //字数

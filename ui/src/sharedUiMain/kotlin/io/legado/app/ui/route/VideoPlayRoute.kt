@@ -155,11 +155,8 @@ fun VideoPlayRoute(
         navigator.resultsFor(entry.id).collect { result ->
             when (result.key) {
                 RouteResults.TOC -> {
-                    // 目录/书签回传当前书章位并加载章节 (保留本页原有进度保存时点)
+                    // 目录/书签回传与选集点击使用同一装载路径，媒体章节发布后保存并同步。
                     (result.payload as? RouteResultPayload.Toc)?.let { toc ->
-                        // 本页目录/书签回传是用户显式章节选择: 与选集点击同源登记 carrier
-                        // 后走既有 loadChapter 注册 (接受即取消在飞 initJob); persistProgress=
-                        // false 避免覆盖刚写入的 durChapterPos, 负值 = 片尾编码原样保留
                         screenModel.onRouteChapterSelected(toc.chapterIndex, toc.chapterPos)
                     }
                 }

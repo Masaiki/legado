@@ -1,28 +1,28 @@
 package io.legado.app.constant
 
+import io.legado.app.utils.epochToYmd
+import io.legado.app.utils.localOffsetMillisAt
+
 /**
  * ThreadSafeDateFormat 的 iOS/鸿蒙 actual 实现。
  *
  * 详见 commonMain/constant/AppConstFormats.kt expect 注释。
  *
  * iOS/鸿蒙无 java.text.SimpleDateFormat (JVM-only), 改用纯 Kotlin 日期格式化:
- * - 不依赖 ThreadLocal (K/N 单线程模型 default; 跨线程共享通过 frozen state)
  * - 不依赖 SimpleDateFormat (无 JVM), 改用本文件 private formatSimpleDate 函数
  * - 支持常见 SimpleDateFormat 模式字母: yyyy/MM/dd/HH/mm/ss/SSS 等
  * - 时区: 默认本地时区 (与 jvmAndAndroidMain 的 SimpleDateFormat(pattern, Locale.getDefault()) 默认本地时区一致)
  *
  * 行为对齐 jvmAndAndroidMain SimpleDateFormat + ThreadLocal:
- * - format(millis) 输出与 SimpleDateFormat.format(Date(millis)) 字节级一致 (常见 pattern)
+ * - 常见数字日期模式按目标时刻的本地时区计算，包含历史夏令时偏移
  * - 线程安全: 无共享可变状态, 每次调用创建新字符串
  */
 actual class ThreadSafeDateFormat actual constructor(private val pattern: String) {
 
     actual fun format(millis: Long): String {
-        // epoch 毫秒 → 本地日期 (UTC + 0 时区偏移, 与 jvmAndAndroidMain 的本地时区行为在 UTC 场景一致)
-        // 注: iOS/鸿蒙无 java.util.TimeZone.getDefault(), 暂按 UTC 处理
-        // 若需本地时区, 应由宿主注入时区偏移量
-        val (y, mo, d) = io.legado.app.utils.yearMonthDayFromMillis(millis)
-        val dayMillis = millis.mod(86_400_000L).toInt()
+        val localMillis = millis + localOffsetMillisAt(millis)
+        val (y, mo, d) = epochToYmd(localMillis)
+        val dayMillis = localMillis.mod(86_400_000L).toInt()
         val totalSeconds = dayMillis / 1000
         val hour = totalSeconds / 3600
         val minute = (totalSeconds % 3600) / 60

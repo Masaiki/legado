@@ -952,7 +952,6 @@ class VideoPlayScreenModel : ScreenModel {
         index: Int,
         pos: Int,
         bookOverride: Book? = null,
-        persistProgress: Boolean = true,
     ) {
         if (shared.curBook == null) return
         shared.progressGate().withStateBlocking {
@@ -960,7 +959,6 @@ class VideoPlayScreenModel : ScreenModel {
         }
         shared.loadChapter(
             index,
-            persistProgress = persistProgress,
             // 原行为拆分: durChapterPos 写原始值 (保留片尾负值编码), seek 位置才 coerce
             seekPositionMs = pos.coerceAtLeast(0).toLong(),
             clearTocRequest = true,
@@ -972,7 +970,7 @@ class VideoPlayScreenModel : ScreenModel {
     /** 页内目录/书签选择按既有 Book 覆盖语义加载。 */
     fun onRouteChapterSelected(index: Int, pos: Int) =
         acceptPageChapter(
-            index, pos, bookOverride = shared.curBook, persistProgress = false,
+            index, pos, bookOverride = shared.curBook,
         )
 
     /** 选集网格点击章节 (对照 Activity openChapter) */
