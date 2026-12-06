@@ -86,6 +86,7 @@ interface ConfirmOptions {
   confirmButtonText?: string
   cancelButtonText?: string
   closeOnHashChange?: boolean
+  closeOnClickModal?: boolean
 }
 
 function showConfirm(options: ConfirmOptions): Promise<'confirm' | 'cancel'> {
@@ -117,7 +118,7 @@ function showConfirm(options: ConfirmOptions): Promise<'confirm' | 'cancel'> {
     const hashHandler = () => {
       if (options.closeOnHashChange !== false) {
         cleanup()
-        reject('cancel')
+        reject('dismiss')
       }
     }
 
@@ -131,9 +132,9 @@ function showConfirm(options: ConfirmOptions): Promise<'confirm' | 'cancel'> {
     }
 
     overlay.addEventListener('click', e => {
-      if (e.target === overlay) {
+      if (e.target === overlay && options.closeOnClickModal !== false) {
         cleanup()
-        reject('cancel')
+        reject('dismiss')
       }
     })
 

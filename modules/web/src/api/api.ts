@@ -74,9 +74,12 @@ const saveBookProgressWithBeacon = (bookProgress: GuardedBookProgress) => {
 
 const getGroups = () => ajax.get<LeagdoApiResponse<BookGroup[]>>('getGroups')
 
-const getBookShelf = (groupId?: number | string) => {
-  const url = groupId !== undefined ? `getBookshelf?groupId=${groupId}` : 'getBookshelf'
-  return ajax.get<LeagdoApiResponse<Book[]>>(url)
+const getBookShelf = (groupId?: number | string, bookUrl?: string, timeout?: number) => {
+  const params = new URLSearchParams()
+  if (groupId !== undefined) params.set('groupId', String(groupId))
+  if (bookUrl) params.set('bookUrl', bookUrl)
+  const qs = params.toString()
+  return ajax.get<LeagdoApiResponse<Book[]>>(qs ? `getBookshelf?${qs}` : 'getBookshelf', timeout ? { timeout } : undefined)
 }
 
 export type CatalogBookMetadata = Pick<BaseBook, 'bookUrl' | 'name' | 'author'> & {

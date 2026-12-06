@@ -77,29 +77,36 @@ class FetchWrapper {
       }
     }
 
-    const response = await fetch(req.url, {
-      ...req.options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(req.options?.headers || {}),
-      },
-    })
-    const data = (await response.json()) as T
-    let result: ApiResponse<T> = {
-      data,
-      status: response.status,
-      headers: response.headers,
-      config: req,
-    }
-
-    for (const interceptor of this._resInterceptors) {
-      if (interceptor.onFulfilled) {
-        // 响应拦截器只校验/透传 LeagdoApiResponse 信封, 不改变 data 类型
-        result = ((await interceptor.onFulfilled(result)) ?? result) as ApiResponse<T>
+    const controller = req.timeout && req.timeout > 0 ? new AbortController() : null
+    const timer = controller ? setTimeout(() => controller.abort(), req.timeout) : null
+    try {
+      const response = await fetch(req.url, {
+        ...req.options,
+        ...(controller && !req.options?.signal ? { signal: controller.signal } : {}),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(req.options?.headers || {}),
+        },
+      })
+      const data = (await response.json()) as T
+      let result: ApiResponse<T> = {
+        data,
+        status: response.status,
+        headers: response.headers,
+        config: req,
       }
-    }
 
-    return result
+      for (const interceptor of this._resInterceptors) {
+        if (interceptor.onFulfilled) {
+          // 响应拦截器只校验/透传 LeagdoApiResponse 信封, 不改变 data 类型
+          result = ((await interceptor.onFulfilled(result)) ?? result) as ApiResponse<T>
+        }
+      }
+
+      return result
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   get<T = unknown>(url: string, config?: FetchConfig) {

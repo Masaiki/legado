@@ -602,8 +602,8 @@ const startReading = async (targetIndex?: number) => {
     }
   }
 
-  const index = targetIndex ?? durChapterIndex.value
-  const pos = targetIndex === undefined ? ((book.value as Book).durChapterPos || 0) : 0
+  const confirmedIndex = durChapterIndex.value
+  const confirmedPos = (book.value as Book).durChapterPos || 0
 
   const origin = ('origin' in book.value ? book.value.origin : '') || ''
   const bookType = ('type' in book.value ? book.value.type : 0) || 0
@@ -613,16 +613,18 @@ const startReading = async (targetIndex?: number) => {
   sessionStorage.setItem('bookName', book.value.name)
   // 服务端 JSON 省略默认值，无作者书没有 author 字段；不能存成字符串 "undefined"
   sessionStorage.setItem('bookAuthor', book.value.author ?? '')
-  sessionStorage.setItem('chapterIndex', String(index))
+  sessionStorage.setItem('chapterIndex', String(confirmedIndex))
   sessionStorage.setItem('baseDurChapterTime', String((book.value as Book).durChapterTime ?? 0))
   if (targetIndex === undefined) {
     sessionStorage.removeItem('explicitChapterTarget')
-    sessionStorage.setItem('serverChapterIndex', String(index))
+    sessionStorage.removeItem('targetChapterIndex')
+    sessionStorage.setItem('serverChapterIndex', String(confirmedIndex))
   } else {
     sessionStorage.setItem('explicitChapterTarget', '1')
+    sessionStorage.setItem('targetChapterIndex', String(targetIndex))
     sessionStorage.removeItem('serverChapterIndex')
   }
-  sessionStorage.setItem('chapterPos', String(pos))
+  sessionStorage.setItem('chapterPos', String(confirmedPos))
   sessionStorage.setItem('isSeachBook', String(!nowInShelf))
   sessionStorage.setItem('bookOrigin', origin)
   sessionStorage.setItem('bookType', String(bookType))
@@ -630,8 +632,8 @@ const startReading = async (targetIndex?: number) => {
 
   store.readingBook = {
     ...book.value,
-    chapterIndex: index,
-    chapterPos: pos,
+    chapterIndex: confirmedIndex,
+    chapterPos: confirmedPos,
     isSeachBook: !nowInShelf,
     coverUrl: cover,
     origin,
@@ -643,15 +645,18 @@ const startReading = async (targetIndex?: number) => {
   })
 }
 
-onMounted(async () => {
+onMounted(() => {
   initBook()
   if (book.value) {
-    const latest = await store.fetchShelfBook(book.value.bookUrl)
-    if (latest && book.value) {
-      book.value = { ...book.value, ...latest }
-      store.setDetailBook(book.value)
-    }
+    const targetUrl = book.value.bookUrl
+    // 目录拉取与最新书架行同步并行发起，避免书架请求慢阻塞目录展示
     loadCatalog()
+    void store.fetchShelfBook(targetUrl).then(latest => {
+      if (latest && book.value?.bookUrl === targetUrl) {
+        book.value = { ...book.value, ...latest }
+        store.setDetailBook(book.value)
+      }
+    })
   } else {
     toast.error('未找到书籍信息')
     goBack()

@@ -125,6 +125,8 @@ function createStatefulMockServer() {
 
   const savedProgressRequests = []
   let failChapterIndex = null
+  let failNextShelfOnce = false
+  let failNextProgressSaveCount = 0
   let nextServerTime = 1700000100000
 
   const server = http.createServer(async (req, res) => {
@@ -169,6 +171,11 @@ function createStatefulMockServer() {
       return
     }
     if (pathname === '/getBookshelf') {
+      if (failNextShelfOnce) {
+        failNextShelfOnce = false
+        sendJson({ isSuccess: false, errorMsg: '模拟书架失败', data: null }, 500)
+        return
+      }
       sendJson({ isSuccess: true, errorMsg: '', data: shelf })
       return
     }
@@ -269,6 +276,11 @@ function createStatefulMockServer() {
     if (pathname === '/saveBookProgress') {
       const raw = await readBody()
       const payload = JSON.parse(raw)
+      if (failNextProgressSaveCount > 0) {
+        failNextProgressSaveCount--
+        sendJson({ isSuccess: false, errorMsg: '模拟保存失败', data: null }, 500)
+        return
+      }
       savedProgressRequests.push(payload)
       const book = shelf.find((b) => b.name === payload.name && (b.author || '') === (payload.author || ''))
       if (!book) {
@@ -379,6 +391,12 @@ function createStatefulMockServer() {
     setFailChapterIndex(idx) {
       failChapterIndex = idx
     },
+    setFailNextShelfOnce(v) {
+      failNextShelfOnce = v
+    },
+    setFailNextProgressSaveCount(n) {
+      failNextProgressSaveCount = n
+    },
   }
 }
 
@@ -476,13 +494,58 @@ async function main() {
     assert.equal((await jumpBtn.textContent())?.trim(), '跳过去')
 
     const countBeforeStay = mock.savedProgressRequests.length
-    await stayBtn.click()
+    // R2-03: 点击冲突框遮罩外缘不得关闭弹窗也不得发送 force
+    await page.locator('.web-confirm-overlay').click({ position: { x: 10, y: 10 } })
+    await page.waitForTimeout(150)
+    assert.equal(await page.locator('.web-confirm-overlay').count(), 1, 'Backdrop click must NOT close conflict modal')
+    assert.equal(mock.savedProgressRequests.length, countBeforeStay, 'Backdrop click must NOT trigger force write')
+
+    // R2-11: 冲突框打开期间按方向键不得改变背景章节或游标
+    await page.keyboard.press('ArrowRight')
+    await page.waitForTimeout(150)
+    assert.ok(
+      (await page.locator('.title').textContent())?.includes('第一章 云起'),
+      'ArrowRight must not switch chapter while conflict modal is open',
+    )
+
+    // R2-04: 点「跳过去」但目标章节请求失败，保留冲突与原章且后续滚动不得覆盖远端
+    mock.setFailChapterIndex(1)
+    await jumpBtn.click()
+    await page.waitForTimeout(300)
+    assert.ok((await page.locator('.title').textContent())?.includes('第一章 云起'), 'Failed jump must stay on chapter 0')
+    await page.mouse.wheel(0, 300)
+    await page.waitForTimeout(250)
+    assert.equal(
+      mock.savedProgressRequests.length,
+      countBeforeStay,
+      'Scrolling after failed jump must NOT overwrite remote progress',
+    )
+    mock.setFailChapterIndex(null)
+
+    // 重新触发回前台弹窗 -> 这次测试 R2-05：点「留在这里」首次保存失败，后续自动重试仍带 writeMode=force
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await page.waitForSelector('.web-confirm-overlay')
+    mock.setFailNextProgressSaveCount(1)
+    await page.locator('.web-btn--cancel').click()
     await page.waitForFunction(() => !document.querySelector('.web-confirm-overlay'))
+    await page.waitForTimeout(200)
+    assert.equal(mock.savedProgressRequests.length, countBeforeStay, 'First save failed on network')
+
+    // 恢复网络后再触发一次保存（或回前台），必须仍然发送 writeMode=force 且用新时间覆盖远端
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+    })
     await page.waitForTimeout(300)
 
     const afterStayRequests = mock.savedProgressRequests.slice(countBeforeStay)
-    assert.ok(afterStayRequests.some((r) => r.writeMode === 'force'), '留在这里 must send writeMode=force')
+    assert.ok(afterStayRequests.some((r) => r.writeMode === 'force'), 'Retry after failed 留在这里 must preserve writeMode=force')
     const forcedReq = afterStayRequests.find((r) => r.writeMode === 'force')
+    assert.equal(forcedReq.durChapterIndex, 0, '留在这里 must keep original chapter 0')
     assert.ok(forcedReq.durChapterTime > remoteTime, 'Force write must use newer time than remote')
 
     // Continue reading -> navigate to next chapter -> must continue saving normally!
@@ -502,6 +565,49 @@ async function main() {
     await page.waitForTimeout(250)
     const recentAfterFail = await page.evaluate(() => JSON.parse(localStorage.getItem('readingRecent') || '{}'))
     assert.equal(recentAfterFail.chapterIndex, 1, 'Failed chapter switch must not overwrite readingRecent')
+    mock.setFailChapterIndex(null)
+
+    // 3b. R2-06：从详情目录选章打开：
+    // (a) 书架查询失败但目标正文加载成功时，不能把该次选章移动丢掉；
+    await page.goto(`${baseUrl}/#/shelf`, { waitUntil: 'networkidle' })
+    mock.setRemoteProgress('mock://book/text', {
+      durChapterIndex: 0,
+      durChapterPos: 0,
+      durChapterTime: Date.now() + 5000,
+      durChapterTitle: textChapters[0].title,
+    })
+    await page.getByText('测试文字小说', { exact: true }).first().click()
+    await page.waitForURL(/#\/book-info/)
+    await page.locator('.action-cell').filter({ hasText: '目录' }).click()
+    await page.waitForSelector('.catalog-dialog-mask')
+    const savesBeforeCatalogJump = mock.savedProgressRequests.length
+    mock.setFailNextShelfOnce(true)
+    await page.locator('.catalog-dialog-mask').getByText('第二章 渡口', { exact: true }).click()
+    await page.waitForURL(/#\/chapter/)
+    await page.waitForFunction(() => document.querySelector('.title')?.textContent?.includes('第二章 渡口'))
+    await page.waitForTimeout(300)
+    const catalogJumpSaves = mock.savedProgressRequests.slice(savesBeforeCatalogJump)
+    assert.ok(
+      catalogJumpSaves.some((r) => r.name === '测试文字小说' && r.durChapterIndex === 1),
+      'Catalog chapter selection must still save chapter 1 even when bookshelf query fails',
+    )
+
+    // (b) 从详情目录选第 3 章打开但第 3 章正文失败，readingRecent 不得被未加载的第 3 章污染
+    await page.goto(`${baseUrl}/#/shelf`, { waitUntil: 'networkidle' })
+    await page.getByText('测试文字小说', { exact: true }).first().click()
+    await page.waitForURL(/#\/book-info/)
+    await page.locator('.action-cell').filter({ hasText: '目录' }).click()
+    await page.waitForSelector('.catalog-dialog-mask')
+    mock.setFailChapterIndex(2)
+    await page.locator('.catalog-dialog-mask').getByText('第三章 终章', { exact: true }).click()
+    await page.waitForURL(/#\/chapter/)
+    await page.waitForTimeout(350)
+    const recentAfterCatalogFail = await page.evaluate(() => JSON.parse(localStorage.getItem('readingRecent') || '{}'))
+    assert.equal(
+      recentAfterCatalogFail.chapterIndex,
+      1,
+      'Failed catalog open must keep confirmed chapter 1 in readingRecent instead of chapter 2',
+    )
     mock.setFailChapterIndex(null)
 
     // 4. 开书定位到服务端最新进度 (#10)
@@ -541,7 +647,7 @@ async function main() {
     })
     await page.waitForTimeout(200)
     const comicBook = mock.shelf.find((b) => b.bookUrl === 'mock://book/comic')
-    assert.ok(comicBook.durChapterPos >= 2, `Comic page should be saved, got ${comicBook.durChapterPos}`)
+    assert.equal(comicBook.durChapterPos, 3, `Comic page should be exact page 3, got ${comicBook.durChapterPos}`)
     const savedComicPage = comicBook.durChapterPos
 
     // Reopen comic from shelf -> verify it scrolls back to savedComicPage
