@@ -775,7 +775,66 @@ async function main() {
       savedComicPage,
     )
 
-    // 6. 同名异源：BookInfo 不当作已在书架，按临时书阅读不写原书进度 (#9 + D3)
+    // 6. 阻断 1 回归：从第 1 章翻第 2 章保存失败、退回详情保存再次失败后，恢复网络重开同本书保留第 2 章并完成保存
+    mock.setRemoteProgress('mock://book/text', {
+      durChapterIndex: 0,
+      durChapterPos: 0,
+      durChapterTime: Date.now() + 20000,
+      durChapterTitle: textChapters[0].title,
+    })
+    let failAutoReopenWrites = true
+    const reopenWrites = []
+    await page.route('**/saveBookProgress', (route) => {
+      reopenWrites.push(route.request().postDataJSON())
+      return failAutoReopenWrites ? route.abort('internetdisconnected') : route.continue()
+    })
+    await page.goto(`${baseUrl}/#/shelf`, { waitUntil: 'networkidle' })
+    await page.getByText('测试文字小说', { exact: true }).first().click()
+    await page.waitForURL(/#\/book-info/)
+    await page.locator('.read-btn').click()
+    await page.waitForURL(/#\/chapter/)
+    await page.waitForSelector('[data-paragraph-index="5"]')
+    await Promise.all([
+      page.waitForEvent('requestfailed', (request) => request.url().endsWith('/saveBookProgress')),
+      page.keyboard.press('ArrowRight'),
+    ])
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('readingRecent') || '{}').chapterIndex === 1)
+    const textShelfEntry = mock.shelf.find((b) => b.bookUrl === 'mock://book/text')
+    assert.equal(textShelfEntry.durChapterIndex, 0)
+    await Promise.all([
+      page.waitForEvent('requestfailed', (request) => request.url().endsWith('/saveBookProgress')),
+      page.evaluate(() => history.back()),
+    ])
+    await page.waitForURL(/#\/book-info/)
+    assert.equal(textShelfEntry.durChapterIndex, 0)
+
+    failAutoReopenWrites = false
+    await page.locator('.read-btn').click()
+    await page.waitForURL(/#\/chapter/)
+    await page.waitForSelector('[data-paragraph-index="5"]')
+    await page.waitForFunction(() =>
+      document.querySelector('.title')?.textContent?.includes('第二章 渡口') &&
+      JSON.parse(localStorage.getItem('readingRecent') || '{}').chapterIndex === 1,
+    )
+    // 等待补发请求落到 mock.shelf，并切前台校验不误报冲突
+    await page.waitForTimeout(300)
+    assert.equal(textShelfEntry.durChapterIndex, 1, 'Reopening same book after offline failure must retry and persist chapter 2')
+    assert.ok(
+      reopenWrites.some((r) => r.writeMode === 'auto' && r.durChapterIndex === 1),
+      'Reopen retry must write chapter 2 with writeMode=auto',
+    )
+    await Promise.all([
+      page.waitForResponse((response) => response.url().includes('/getBookshelf?bookUrl=')),
+      page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+        document.dispatchEvent(new Event('visibilitychange'))
+      }),
+    ])
+    assert.equal(await page.locator('.web-confirm-overlay').count(), 0)
+    assert.equal(textShelfEntry.durChapterIndex, 1)
+    await page.unroute('**/saveBookProgress')
+
+    // 7. 同名异源：BookInfo 不当作已在书架，按临时书阅读不写原书进度 (#9 + D3)
     const shelfBookBefore = { ...mock.shelf.find((b) => b.bookUrl === 'mock://book/text') }
     await page.goto(`${baseUrl}/#/search`, { waitUntil: 'networkidle' })
     await page.locator('input').first().fill('测试文字小说')

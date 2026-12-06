@@ -550,4 +550,55 @@ describe('bookStore 进度保存与 beacon', () => {
     expect(store.progressConflict).toBeUndefined()
     expect(store.progressSessions[JSON.stringify(['新书', '作者'])].base).toBe(500)
   })
+
+  it('阻断 1: 同书重开保留未确认的普通移动（原基准自动补发；远端推进时走冲突提示）', async () => {
+    // 1. 服务端基准未变（t=100）：保留第 1 章待发送，重开后恢复游标并在前台/保存时重试写入
+    const store = setup()
+    const spy = vi.spyOn(API, 'saveBookProgress')
+      .mockRejectedValueOnce(new Error('transport outage while saving'))
+      .mockImplementation(async body => okResponse(body as BookProgress) as never)
+    store.recordReadingProgress(1, 90)
+    await store.saveBookProgress()
+    expect(spy.mock.calls[0][0]).toMatchObject({ durChapterIndex: 1, durChapterPos: 90, writeMode: 'auto' })
+
+    store.setReadingBook({ ...store.readingBook, chapterIndex: 0, chapterPos: 10 }, 100)
+    expect(store.readingBook.chapterIndex).toBe(1)
+    expect(store.readingBook.chapterPos).toBe(90)
+    vi.spyOn(API, 'getBookShelf').mockResolvedValueOnce({
+      data: {
+        isSuccess: true,
+        data: [{
+          bookUrl: 'u', name: 'N', author: 'A',
+          durChapterIndex: 0, durChapterPos: 10, durChapterTime: 100,
+        }],
+      },
+    } as never)
+    await store.checkForegroundProgressConflict()
+    expect(spy).toHaveBeenCalledTimes(2)
+    expect(spy.mock.calls[1][0]).toMatchObject({ durChapterIndex: 1, durChapterPos: 90, writeMode: 'auto', baseDurChapterTime: 100 })
+    expect(store.readingBook.chapterIndex).toBe(1)
+
+    // 2. 服务端确实已由另一设备更新（t=250）：保留原基准并保留待发移动，补发时触发冲突框而非盲覆盖
+    const store2 = useBookStore()
+    store2.catalog = [
+      { index: 0, title: '第一章' },
+      { index: 1, title: '第二章' },
+    ] as BookChapter[]
+    store2.setReadingBook({ bookUrl: 'u2', name: 'N2', author: 'A', chapterIndex: 0, chapterPos: 10 } as never, 100)
+    const conflictRemote: BookProgress = {
+      name: 'N2', author: 'A', durChapterIndex: 0, durChapterPos: 45, durChapterTime: 250, durChapterTitle: '第一章',
+    }
+    const spy2 = vi.spyOn(API, 'saveBookProgress')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({
+        data: { isSuccess: true, errorMsg: '', data: { status: 'conflict', progress: conflictRemote, cloud: 'skipped' } },
+      } as never)
+    store2.recordReadingProgress(1, 90)
+    await store2.saveBookProgress()
+    store2.setReadingBook({ ...store2.readingBook, chapterIndex: 0, chapterPos: 45 }, 250)
+    await store2.saveBookProgress()
+    expect(spy2).toHaveBeenCalledTimes(2)
+    expect(spy2.mock.calls[1][0]).toMatchObject({ durChapterIndex: 1, durChapterPos: 90, baseDurChapterTime: 100 })
+    expect(store2.progressConflict).toEqual(conflictRemote)
+  })
 })

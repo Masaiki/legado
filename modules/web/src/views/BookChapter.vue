@@ -1352,16 +1352,17 @@ onMounted(async () => {
         confirmedPos = confirmedIdx === chapterIndex ? chapterPos : 0
       }
 
-      // 始终以已确认书架游标建立会话，确保目录选章失败时 readingRecent 不被目标章污染，成功时可正确记为一次移动
+      // 始终以已确认书架游标（或尚未送达服务端的同书待保存移动）建立会话
       store.setReadingBook(
         { ...book, chapterIndex: confirmedIdx, chapterPos: confirmedPos, type: bookType.value },
         resolvedBase,
       )
+      const pendingCursor = !explicitTarget ? store.pendingAutoCursor() : undefined
       const targetIdxNum = targetChapterRaw !== null ? Number(targetChapterRaw) : chapterIndex
       const loadIndex = explicitTarget
         ? (chapters[targetIdxNum] ? targetIdxNum : 0)
-        : confirmedIdx
-      const loadPos = explicitTarget ? 0 : confirmedPos
+        : (pendingCursor ? pendingCursor.index : confirmedIdx)
+      const loadPos = explicitTarget ? 0 : (pendingCursor ? pendingCursor.pos : confirmedPos)
 
       progressReady.value = true
       window.addEventListener('keyup', handleKeyPress)
@@ -1379,6 +1380,10 @@ onMounted(async () => {
       }
       const loadedOk = await getContent(loadIndex, true, loadPos, false, explicitTarget && !isSeachBook)
       if (!isComponentMounted) return
+      if (loadedOk && !isSeachBook && !explicitTarget && pendingCursor) {
+        // 恢复待保存本地移动后立即补发；若服务端已更新他端进度会收到 conflict 并弹窗
+        void store.saveBookProgress()
+      }
       document.title = '...'
       const titleIdx = loadedOk ? loadIndex : confirmedIdx
       document.title = name + ' | ' + (chapters[titleIdx]?.title ?? '')

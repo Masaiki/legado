@@ -301,13 +301,42 @@ export const useBookStore = defineStore('book', {
       const session = this.progressSessions[key]
       if (session && session.bookUrl === readingBook.bookUrl) {
         session.token = token
-        if (baseDurChapterTime > session.base) {
-          session.base = baseDurChapterTime
-        }
-        // 重开同本书时保留未送达的 pendingForce，清理旧游标 pendingAuto
-        session.pendingAuto = undefined
         session.conflict = undefined
-        session.cursor = cursor
+
+        const hasPendingForce = session.pendingForce?.bookUrl === readingBook.bookUrl
+        let retainedAuto = session.pendingAuto?.bookUrl === readingBook.bookUrl ? session.pendingAuto : undefined
+        if (retainedAuto && baseDurChapterTime > session.base) {
+          const mapped = this.catalog.findIndex(
+            (c, i) => (c.index ?? i) === retainedAuto!.snapshot.durChapterIndex,
+          )
+          const autoIndex = mapped >= 0 ? mapped : (session.cursor?.index ?? readingBook.chapterIndex)
+          if (samePosition(autoIndex, retainedAuto.snapshot.durChapterPos, readingBook.chapterIndex, readingBook.chapterPos)) {
+            session.pendingAuto = undefined
+            retainedAuto = undefined
+          }
+        }
+
+        if (!hasPendingForce && !retainedAuto) {
+          if (baseDurChapterTime > session.base) {
+            session.base = baseDurChapterTime
+          }
+          session.cursor = cursor
+          return
+        }
+
+        // 重开同本书时保留未确认的普通移动（或未完成 force）：优先以本地待确认位置恢复阅读，并保留原基准触发补传/冲突检测
+        if (retainedAuto) {
+          const mapped = this.catalog.findIndex(
+            (c, i) => (c.index ?? i) === retainedAuto!.snapshot.durChapterIndex,
+          )
+          const autoIndex = mapped >= 0 ? mapped : (session.cursor?.index ?? readingBook.chapterIndex)
+          const autoPos = Math.abs(retainedAuto.snapshot.durChapterPos)
+          this.readingBook.chapterIndex = autoIndex
+          this.readingBook.chapterPos = autoPos
+          session.cursor = { index: autoIndex, pos: autoPos }
+        } else {
+          session.cursor = cursor
+        }
       } else {
         // 换书或同书换源（bookUrl 改变）：清理旧源会话，绝不继承 pendingForce
         this.progressSessions[key] = {
@@ -316,6 +345,19 @@ export const useBookStore = defineStore('book', {
           base: baseDurChapterTime,
           cursor,
         }
+      }
+    },
+    pendingAutoCursor(): { index: number; pos: number } | undefined {
+      const { bookUrl, name, author } = this.readingBook
+      const session = this.progressSessions[progressKey(name, author)]
+      const pending = session?.pendingAuto
+      if (!pending || pending.bookUrl !== bookUrl) return undefined
+      const mapped = this.catalog.findIndex(
+        (c, i) => (c.index ?? i) === pending.snapshot.durChapterIndex,
+      )
+      return {
+        index: mapped >= 0 ? mapped : (session.cursor?.index ?? this.readingBook.chapterIndex),
+        pos: Math.abs(pending.snapshot.durChapterPos),
       }
     },
     currentSessionToken(): number | undefined {
