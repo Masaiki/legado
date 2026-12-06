@@ -275,6 +275,12 @@ open class ReadBookShared : CoroutineScope {
     var curChapter: TextChapterShared?
         get() = _curTextChapter.value
         set(value) {
+            // 从章末恢复或回上一章末页，先按本机排版归一，再通知正文已就绪。
+            if (durChapterPosValue == POSITION_PENDING_PAGE && value?.chapterIndex == durChapterIndexValue &&
+                value.pages.firstOrNull()?.isMsgPage == false
+            ) {
+                durChapterPosValue = value.lastReadLength
+            }
             _curTextChapter.value = value
             _durPageIndex.value = durPageIndexValue
         }
@@ -597,6 +603,15 @@ open class ReadBookShared : CoroutineScope {
         withContext(IoDispatcher) { saveReadNow(snapshot) }
     }
 
+    /** 将显示位置编码为阅读进度，保留当前已保存的章末锚点。 */
+    fun chapterPositionForSaving(savedProgress: BookProgress): Int {
+        val chapter = curChapter
+        val lastPageStart = chapter
+            ?.takeIf { it.pages.isNotEmpty() && it.isLastIndex(durPageIndexValue) }
+            ?.lastReadLength
+        return savedProgress.chapterPositionForSaving(durChapterIndexValue, durChapterPosValue, lastPageStart)
+    }
+
     /** 调用当下固定书/章序/末页编码/已接纳章; 后台落库只写该快照。 */
     private fun snapshotForSaveRead(): ChapterProgressSnapshot? =
         progressWriteGate.snapshotBlocking { ticket ->
@@ -610,8 +625,7 @@ open class ReadBookShared : CoroutineScope {
             ChapterProgressSnapshot(
             book = book,
             durChapterIndex = index,
-            durChapterPos = durChapterPosValue *
-                (if (curChapter?.isLastIndex(durPageIndexValue) == true) -1 else 1),
+            durChapterPos = chapterPositionForSaving(BookProgress(book)),
             chapter = chapter,
             chapterUrl = chapterUrl,
                 stillCurrent = { !isProgressDetached },

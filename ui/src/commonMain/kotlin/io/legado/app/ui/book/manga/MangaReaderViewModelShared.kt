@@ -519,7 +519,7 @@ class MangaReaderViewModelShared(
                             book = previous,
                             durChapterIndex = index,
                             // 末图停留时位置取负编码"停在章末"; 章按已接纳地址取
-                            durChapterPos = chapterPosFor(index),
+                            durChapterPos = chapterPosFor(BookProgress(previous), index),
                             chapter = chapter,
                             chapterUrl = chapterUrl,
                             stillCurrent = { staleProgressChapterUrl == null },
@@ -752,7 +752,7 @@ class MangaReaderViewModelShared(
         // chapterSize/simulatedChapterSize 是派生属性, 随 _chapterList 自动跟进, 无需在此同步
         if (isDiffBook || _durChapterIndex.value != book.durChapterIndex) {
             _durChapterIndex.value = book.durChapterIndex
-            _durChapterPos.value = book.durChapterPos * (if (book.durChapterPos < 0) -1 else 1)
+            _durChapterPos.value = BookProgress(book).chapterPositionForReading()
             clearMangaChapterLocked()
         }
         // `> 0` 守卫: 目录还没装载时上界为 0, 无守卫会把进度直接抹成第一章并落库
@@ -1211,10 +1211,13 @@ class MangaReaderViewModelShared(
      * 内联 app 端 `book.saveRead()` 逻辑 (updateProgress + ReadTimeRecorder.flushAll),
      * 因 shared 无 Book.saveRead 扩展 (其依赖 runBlocking + appDb, 已由 provider 替代)。
      */
-    /** 本章进度位置: 末图停留时取负编码"停在章末" (口径同文字模式的末页编码)。 */
-    private fun chapterPosFor(index: Int): Int = _durChapterPos.value * (
-        if (curMangaChapter?.imageCount == _durChapterPos.value + 1) -1 else 1
-        )
+    /** 末图保存用负数编码；直开原地停留时保留已存的章末锚点。 */
+    private fun chapterPosFor(savedProgress: BookProgress, index: Int): Int {
+        val position = _durChapterPos.value
+        val lastImage = curMangaChapter?.imageCount?.minus(1)
+            ?.takeIf { it >= 0 && (position == it || position == Int.MAX_VALUE) }
+        return savedProgress.chapterPositionForSaving(index, position, lastImage)
+    }
 
     /** 目录提交边界读取当前已展示图片章节的真实地址与同一目标位置; 换书/换源/换代后返回 null。 */
     private fun activeProgressFor(
@@ -1286,7 +1289,7 @@ class MangaReaderViewModelShared(
     }
 
     /** 调用时固定的进度快照 (书/章序/末图编码/已接纳章), 之后的异步保存不再回读当前状态。 */
-    private fun takeProgressSnapshot(): ChapterProgressSnapshot? =
+    private fun takeProgressSnapshot(acceptedProgress: BookProgress? = null): ChapterProgressSnapshot? =
         progressWriteGate.snapshotBlocking { ticket ->
             if (staleProgressChapterUrl != null) return@snapshotBlocking null
             val book = _book.value ?: return@snapshotBlocking null
@@ -1302,7 +1305,7 @@ class MangaReaderViewModelShared(
             ChapterProgressSnapshot(
                 book = book,
                 durChapterIndex = index,
-                durChapterPos = chapterPosFor(index),
+                durChapterPos = chapterPosFor(acceptedProgress ?: BookProgress(book), index),
                 chapter = chapter,
                 chapterUrl = chapterUrl,
                 stillCurrent = { staleProgressChapterUrl == null },
@@ -1405,7 +1408,7 @@ class MangaReaderViewModelShared(
         if (!setProgress(progress)) return false
         contentScope.launch {
             mangaContent.first { it?.curFinish == true && takeProgressSnapshot()?.durChapterIndex == progress.durChapterIndex }
-            val snapshot = takeProgressSnapshot() ?: return@launch
+            val snapshot = takeProgressSnapshot(acceptedProgress = progress) ?: return@launch
             if (snapshot.book === book && snapshot.durChapterIndex == progress.durChapterIndex) {
                 ChapterProgressStore.save(snapshot, progress.durChapterTime)
             }

@@ -36,6 +36,19 @@ data class BookProgress(
     fun chapterPositionForReading(): Int =
         if (durChapterPos < 0) Int.MAX_VALUE else durChapterPos
 
+    /**
+     * 直开已保存的章末时，本机末页/末图的起点只用于显示。
+     * 仍在该起点就保留原章末编码，跨排版不会改写位置或推进时间。
+     */
+    fun chapterPositionForSaving(index: Int, position: Int, lastPageStart: Int?): Int {
+        if (lastPageStart == null) return position
+        val resolvedPosition = if (position == Int.MAX_VALUE) lastPageStart else position
+        if (durChapterIndex == index && durChapterPos < 0 && resolvedPosition == lastPageStart) {
+            return durChapterPos
+        }
+        return -resolvedPosition
+    }
+
     fun belongsTo(book: Book): Boolean = name == book.name && author == book.author
 
     /** 原地保存保留变更时间，章末标记本身不算移动。 */

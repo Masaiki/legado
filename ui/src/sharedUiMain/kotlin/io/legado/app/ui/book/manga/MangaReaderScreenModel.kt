@@ -891,7 +891,7 @@ class MangaReaderScreenModel : ScreenModel {
                                     ) {
                                         val book = shared.book.value
                                         if (book != null) {
-                                            jumpAt = ChapterPositionAt(book.durChapterIndex, abs(book.durChapterPos))
+                                            jumpAt = ChapterPositionAt(book.durChapterIndex, BookProgress(book).chapterPositionForReading())
                                         }
                                     }
                                 }
@@ -904,7 +904,7 @@ class MangaReaderScreenModel : ScreenModel {
                         }
                         val book = shared.book.value
                         if (book != null) {
-                            requestJumpTo(book.durChapterIndex, abs(book.durChapterPos))
+                            requestJumpTo(book.durChapterIndex, BookProgress(book).chapterPositionForReading())
                         }
                     },
                 )

@@ -1,6 +1,7 @@
 package io.legado.app.model
 
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookProgress
 
 /**
  * ReadBook.initData/loadBook 共用的纯状态判定。
@@ -28,6 +29,6 @@ fun calculateReadBookInitState(
         shouldDropChapterList = firstChapterBookUrl != incomingBook.bookUrl,
         shouldResetProgress = isDifferentBook || currentChapterIndex != incomingBook.durChapterIndex,
         chapterIndex = incomingBook.durChapterIndex,
-        chapterPosition = incomingBook.durChapterPos * if (incomingBook.durChapterPos < 0) -1 else 1,
+        chapterPosition = BookProgress(incomingBook).chapterPositionForReading(),
     )
 }

@@ -2062,9 +2062,6 @@ class ReadBookViewModelShared(
                     // 保留滚动偏移与页位, 只更新页状态, 不触发 preDownload (避免网络请求/JS执行)
                     pageList.clear()
                     pageList.addAll(textChapter.pages)
-                    if (readBook.durChapterPos.value == POSITION_PENDING_PAGE) {
-                        readBook.updateDurChapterPos(textChapter.lastReadLength)
-                    }
                     syncPageFlows()
                 }
             }
@@ -2251,8 +2248,11 @@ class ReadBookViewModelShared(
     }
 
     /** 调用当下固定有效进度快照; 身份缺失/不匹配返回 null; 退出最终保存使用交接票据。 */
-    private fun currentProgressSnapshot(forHandoff: Boolean = false): ChapterProgressSnapshot? =
-        publishedIdentity?.let { progressSnapshot(it, forHandoff) }
+    private fun currentProgressSnapshot(
+        forHandoff: Boolean = false,
+        acceptedProgress: BookProgress? = null,
+    ): ChapterProgressSnapshot? =
+        publishedIdentity?.let { progressSnapshot(it, forHandoff, acceptedProgress) }
 
     /**
      * 调用当下按已生效身份固定进度快照 (书/章/末页编码/内存章), 之后的保存/上传只操作快照。
@@ -2260,6 +2260,13 @@ class ReadBookViewModelShared(
      * 身份不存在/不匹配返回 null (半初始化或已切走的书不得被当成当前进度落库)。
      */
     fun progressSnapshot(expected: BookContentKey, forHandoff: Boolean = false): ChapterProgressSnapshot? =
+        progressSnapshot(expected, forHandoff, acceptedProgress = null)
+
+    private fun progressSnapshot(
+        expected: BookContentKey,
+        forHandoff: Boolean,
+        acceptedProgress: BookProgress?,
+    ): ChapterProgressSnapshot? =
         readBook.progressSnapshot(bypassSelection = forHandoff) { ticket ->
             if (publishedContentKey != expected) return@progressSnapshot null
             if (readBook.isProgressDetached) return@progressSnapshot null
@@ -2274,7 +2281,7 @@ class ReadBookViewModelShared(
             ChapterProgressSnapshot(
                 book = book,
                 durChapterIndex = index,
-                durChapterPos = encodedChapterPos(),
+                durChapterPos = readBook.chapterPositionForSaving(acceptedProgress ?: BookProgress(book)),
                 // 按已接纳章地址取内存目录里的同一章; 目录交换后不得按旧序号猜新章
                 chapter = readBook.chapterList.value.firstOrNull { it.url == chapterUrl },
                 chapterUrl = chapterUrl,
@@ -2340,16 +2347,6 @@ class ReadBookViewModelShared(
                 ChapterProgressStore.uploadSaved(snapshot.book.bookUrl)
             }
         }
-    }
-
-    /**
-     * 章内位置的落库编码：末页停留时取负编码「停在章末」（原版 ReadBook.saveRead），
-     * 重进时由 [ReadBookShared.loadBook] 归一还原。
-     */
-    private fun encodedChapterPos(): Int {
-        val textChapter = readBook.curTextChapter.value
-        val atLastPage = textChapter != null && textChapter.isLastIndex(readBook.durPageIndexValue)
-        return readBook.durChapterPos.value * (if (atLastPage) -1 else 1)
     }
 
     // region WebDav 进度同步（对照 app 端 BaseReadViewModel.syncProgress/uploadProgress + ReadBookViewModel.initBook）
@@ -2437,7 +2434,7 @@ class ReadBookViewModelShared(
         markUserChapterSelection()
         lastShownChapterUrl = null
         setProgress(progress, onLoaded = {
-            currentProgressSnapshot()?.let { snapshot ->
+            currentProgressSnapshot(acceptedProgress = progress)?.let { snapshot ->
                 contentScope.launch(IoDispatcher) { ChapterProgressStore.save(snapshot, progress.durChapterTime) }
             }
         })
@@ -3036,10 +3033,6 @@ class ReadBookViewModelShared(
         }
         // 跨章朗读起点已随 openChapter 的完成回调携带 (见 [readAloudFromVisibleStart]),
         // 无需在此消费待办标记
-        // toLast 且上一章未预载时的待定位置：落到末页后归一为该页页首
-        if (readBook.durChapterPos.value == POSITION_PENDING_PAGE) {
-            readBook.updateDurChapterPos(textChapter.lastReadLength)
-        }
         syncPageFlows()
         // 对照 app 端 contentLoadFinish → curPageChanged → preDownload
         preDownload()

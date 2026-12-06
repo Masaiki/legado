@@ -1,6 +1,9 @@
 package io.legado.app.help
 
+import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookProgress
+import io.legado.app.model.ReadBookShared
+import io.legado.app.model.calculateReadBookInitState
 import io.legado.app.ui.book.read.page.entities.TextChapterShared
 import io.legado.app.ui.book.read.page.entities.TextLine
 import io.legado.app.ui.book.read.page.entities.TextPage
@@ -52,6 +55,57 @@ class WebDavProgressUploadTest {
         }
         val chapter = TextChapterShared(chapterEnd.durChapterIndex, pages)
         assertEquals(chapter.lastIndex, chapter.getPageIndexByCharIndex(chapterEnd.chapterPositionForReading()))
+    }
+
+    @Test
+    fun `书架直开跨排版章末 不翻页保存原进度且不上传`() {
+        val reader = openSavedChapterEnd(savedPos = -500, offsets = listOf(0, 800, 1600, 2400, 3200))
+        val saved = BookProgress(requireNotNull(reader.bookValue))
+        assertEquals(4, reader.durPageIndexValue)
+
+        // 就绪时已换成本机页首，暂停/退出快照仍应带上已经保存的远端章末。
+        assertEquals(3200, reader.durChapterPosValue)
+        val snapshot = reader.chapterPositionForSaving(saved)
+        val time = saved.timeAfterMove(5, snapshot, 400)
+        assertEquals(-500, snapshot)
+        assertEquals(300L, time)
+        assertFalse(canUploadReadingProgress(saved.copy(durChapterPos = snapshot, durChapterTime = time), saved))
+
+        assertTrue(reader.moveToPrevPage())
+        val moved = reader.chapterPositionForSaving(saved)
+        val movedTime = saved.timeAfterMove(5, moved, 400)
+        assertEquals(2400, moved)
+        assertEquals(400L, movedTime)
+        assertTrue(canUploadReadingProgress(saved.copy(durChapterPos = moved, durChapterTime = movedTime), saved))
+    }
+
+    @Test
+    fun `本机读到末页再次直开仍在末页并保留标记`() {
+        val reader = openSavedChapterEnd(savedPos = -3200, offsets = listOf(0, 800, 3200))
+        val saved = BookProgress(requireNotNull(reader.bookValue))
+        assertEquals(2, reader.durPageIndexValue)
+        assertEquals(3200, reader.durChapterPosValue)
+        assertEquals(-3200, reader.chapterPositionForSaving(saved))
+    }
+
+    @Test
+    fun `本机只有一页时被恢复的章末仍保留负数标记`() {
+        val reader = openSavedChapterEnd(savedPos = -500, offsets = listOf(0))
+        val saved = BookProgress(requireNotNull(reader.bookValue))
+        assertEquals(0, reader.durChapterPosValue)
+        assertEquals(-500, reader.chapterPositionForSaving(saved))
+    }
+
+    private fun openSavedChapterEnd(savedPos: Int, offsets: List<Int>): ReadBookShared {
+        val book = Book(bookUrl = "test://book", durChapterIndex = 5, durChapterPos = savedPos, durChapterTime = 300)
+        val init = calculateReadBookInitState(null, null, 0, book)
+        val pages = offsets.map { offset -> TextPage().apply { addLine(TextLine(chapterPosition = offset)) } }
+        return ReadBookShared().apply {
+            bookValue = book
+            durChapterIndexValue = init.chapterIndex
+            durChapterPosValue = init.chapterPosition
+            curChapter = TextChapterShared(init.chapterIndex, pages)
+        }
     }
 
     @Test
