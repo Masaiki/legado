@@ -559,6 +559,7 @@ object BookController {
                 val keepNotShelf = oldBook == null || (oldBook.type and BookType.notShelf) > 0
                 // 禁止复用的 Loader 在网络返回后先行写入半套 Book/chapters；由本临界区统一发布。
                 book.addType(BookType.notShelf)
+                val beforeToc = book.copy()
                 val toc = tocFetchPort.fetchToc(book, source)
                 if (!keepNotShelf) book.removeType(BookType.notShelf)
                 if (sourceChanged) BookStorageProviders.get().delContent(oldBook)
@@ -582,7 +583,8 @@ object BookController {
                             // 发布顺序为「删旧目录 → 更新 Book/origin → 插入新目录」
                             txChapterDao.delByBook(book.bookUrl)
                             if (latestDbBook != null) {
-                                // R2-08: 以事务内最新行作底，仅更新本次目录获取实际拥有的字段，避免覆盖挂起期间 saveBook 修改的元数据
+                                // R2-08: 以事务内最新行作底，仅更新本次目录获取实际拥有的字段，避免覆盖挂起期间 saveBook 修改的元数据。
+                                // 本地书的目录加载会检测编码、识别章节规则、统计字数 (如 TextFileCore)，这几项被加载器改了就归本次发布
                                 val previousTotal = latestDbBook.totalChapterNum
                                 val resolvedLatestTitle = toc.lastOrNull()?.title?.takeIf { it.isNotBlank() }
                                     ?: book.latestChapterTitle
@@ -590,7 +592,12 @@ object BookController {
                                 val publishBook = latestDbBook.copy(
                                     origin = if (sourceChanged) book.origin else latestDbBook.origin,
                                     originName = if (sourceChanged) book.originName else latestDbBook.originName,
-                                    tocUrl = if (sourceChanged || (oldTocUrlBlank && book.tocUrl.isNotBlank())) {
+                                    charset = if (book.charset != beforeToc.charset) book.charset else latestDbBook.charset,
+                                    tocUrl = if (
+                                        sourceChanged ||
+                                        (oldTocUrlBlank && book.tocUrl.isNotBlank()) ||
+                                        book.tocUrl != beforeToc.tocUrl
+                                    ) {
                                         book.tocUrl
                                     } else {
                                         latestDbBook.tocUrl
@@ -621,7 +628,8 @@ object BookController {
                                     },
                                     wordCount = if (
                                         explicitWordCount != null ||
-                                        (didFetchBookInfo && !book.wordCount.isNullOrBlank() && latestDbBook.wordCount == oldBook?.wordCount)
+                                        (didFetchBookInfo && !book.wordCount.isNullOrBlank() && latestDbBook.wordCount == oldBook?.wordCount) ||
+                                        book.wordCount != beforeToc.wordCount
                                     ) {
                                         book.wordCount
                                     } else {

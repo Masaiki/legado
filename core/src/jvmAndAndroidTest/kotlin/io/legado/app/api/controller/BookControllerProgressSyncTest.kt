@@ -954,6 +954,44 @@ class BookControllerProgressSyncTest {
     }
 
     @Test
+    fun `refreshToc persists charset tocUrl and wordCount detected by local loader`() = runBlocking {
+        withTimeout(5_000) {
+            val url = "local-gbk.txt"
+            // 本地 TXT 导入时编码与章节规则都未知 (TextFile.upBookInfo 为空实现)
+            db.bookDao.insert(
+                shelfBook(url, 0, 0, 100L, "第一章").copy(
+                    origin = BookType.localTag,
+                    type = BookType.text or BookType.local,
+                    charset = null,
+                    tocUrl = "",
+                    wordCount = null,
+                )
+            )
+            BookController.tocFetchPort = BookController.TocFetchPort { book, _ ->
+                // 与 TextFileCore.getChapterList 一致: 在传入的 Book 上写检测结果
+                book.charset = "GB18030"
+                book.tocUrl = "^第.+章"
+                book.wordCount = "1.2万字"
+                listOf(
+                    BookChapter(url = "$url#0", title = "第一章", bookUrl = url, index = 0),
+                    BookChapter(url = "$url#1", title = "第二章", bookUrl = url, index = 1),
+                )
+            }
+            try {
+                val res = BookController.refreshToc(mapOf("url" to listOf(url)))
+                assertTrue(res.errorMsg, res.isSuccess)
+                val saved = db.bookDao.getBook(url)!!
+                assertEquals("GB18030", saved.charset)
+                assertEquals("^第.+章", saved.tocUrl)
+                assertEquals("1.2万字", saved.wordCount)
+                assertEquals(2, saved.totalChapterNum)
+            } finally {
+                BookController.resetProgressSyncStateForTest(fakePort)
+            }
+        }
+    }
+
+    @Test
     fun `R2-09 oversized temp catalog does not evict existing valid temp catalogs`() = runBlocking {
         withTimeout(5_000) {
             val base = "https://src-budget.example"
