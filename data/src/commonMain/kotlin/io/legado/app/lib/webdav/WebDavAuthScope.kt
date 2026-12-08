@@ -65,8 +65,48 @@ fun isRequestUrlInScope(scopeUrl: String, requestUrl: String): Boolean {
 
 /** URI 规范化两遍: 上游库一次规范化后仍可能出现新的点段/编码点段, 二次规范化后才是稳定形态。 */
 private fun normalizeUri(url: String): URIReference? = runCatching {
-    URIReference.parse(url).normalize()?.normalize()
+    URIReference.parse(strictUriForm(url)).normalize()?.normalize()
 }.getOrNull()
+
+/**
+ * 实际请求 URL 的 RFC 3986 严格形态, 只用于范围比较。
+ *
+ * OkHttp / Ktor 按 WHATWG 规则原样发送路径里的 `[` `]` 和查询里的 `{` `|` 等字符 (如书名
+ * `书[娱乐圈]` 的进度文件), 严格的 URI 库会拒绝解析, 范围检查就把合法请求当成越界。
+ * 这里把 authority 之后 RFC 3986 不允许直接出现的字符按 UTF-8 百分号编码, 已有的 `%XX` 原样保留,
+ * 不成对的 `%` (如书名 `100%`) 编码为 `%25`; authority 不动 (IPv6 字面量的方括号在那里合法)。
+ * 编码不会产生点段, 不改变路径层级。
+ */
+private fun strictUriForm(url: String): String {
+    val authorityStart = url.indexOf("://").takeIf { it >= 0 }?.plus(3) ?: return url
+    val tailStart = url.indexOfAny(charArrayOf('/', '?', '#'), authorityStart).takeIf { it >= 0 } ?: return url
+    val out = StringBuilder(url.length + 16).append(url, 0, tailStart)
+    var i = tailStart
+    while (i < url.length) {
+        if (isUriCharAt(url, i)) {
+            out.append(url[i++])
+            continue
+        }
+        val runEnd = (i until url.length).firstOrNull { isUriCharAt(url, it) } ?: url.length
+        url.substring(i, runEnd).encodeToByteArray().forEach { byte ->
+            val v = byte.toInt() and 0xFF
+            out.append('%').append(HEX[v shr 4]).append(HEX[v and 0x0F])
+        }
+        i = runEnd
+    }
+    return out.toString()
+}
+
+private const val HEX = "0123456789ABCDEF"
+
+/** RFC 3986 中 authority 之后可以直接出现的字符: unreserved、sub-delims、`:@/?#`, 以及构成 `%XX` 的 `%`。 */
+private fun isUriCharAt(url: String, i: Int): Boolean {
+    val c = url[i]
+    if (c == '%') return i + 2 < url.length && isHex(url[i + 1]) && isHex(url[i + 2])
+    return c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c in "-._~!$&'()*+,;=:@/?#"
+}
+
+private fun isHex(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
 
 /** WebDav 配置里的 dav/davs 与实际 HTTP 协议等价。 */
 private fun httpScheme(scheme: String?): String? = when (scheme?.lowercase()) {
