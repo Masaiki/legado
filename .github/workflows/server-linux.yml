@@ -27,11 +27,18 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up JDK 21
+      - name: Set up JDK 17 + 21
+        # build-logic needs a JDK 17 toolchain; the container has none preinstalled (unlike ubuntu runners)
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: 21
+          java-version: |
+            17
+            21
+
+      - name: Set up Android SDK
+        # data/core/ui declare android targets, so configuration needs an SDK even for :desktop tasks
+        uses: android-actions/setup-android@v3
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
@@ -41,7 +48,8 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           version=$(date -d "8 hour" -u +3.%y.%m%d%H%M)
-          ./gradlew :desktop:createReleaseDistributable -PappVersion=$version --no-daemon --warning-mode all
+          ./gradlew :desktop:createReleaseDistributable -PappVersion=$version --no-daemon --warning-mode all \
+            -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_21_X64
 
       - name: Verify natives and pack
         shell: bash
