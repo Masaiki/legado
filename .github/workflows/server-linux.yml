@@ -4,7 +4,10 @@ name: Linux server bundle
 # Runs inside debian:bookworm so liblegado_quickjs.so links against glibc 2.36: ubuntu-latest
 # (26.04) would raise the GLIBC_* floor above older distros. Building on Linux also keeps the
 # Linux natives inside jna / sqlite-bundled / zstd-kmp jars, which a macOS build strips.
+# push trigger: the fork's default branch is master, so a dispatch-only workflow living on dev cannot be run.
 on:
+  push:
+    branches: [dev]
   workflow_dispatch:
 
 permissions:
