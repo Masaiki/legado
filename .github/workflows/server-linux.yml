@@ -39,6 +39,9 @@ jobs:
       - name: Set up Android SDK
         # data/core/ui declare android targets, so configuration needs an SDK even for :desktop tasks
         uses: android-actions/setup-android@v3
+        with:
+          # default list includes the removed 'tools' package; AGP fetches platforms/build-tools itself
+          packages: 'platform-tools'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
