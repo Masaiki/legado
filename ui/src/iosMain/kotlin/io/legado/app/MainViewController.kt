@@ -62,8 +62,6 @@ import io.legado.app.ui.root.PlatformServiceProviders
 import io.legado.app.ui.root.ScreenModelStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import platform.UIKit.UIViewController
 
@@ -172,11 +170,7 @@ fun MainViewController(): UIViewController {
                             StartupMaintenanceShared.initDefaultData()
                             // cacheExtraMayHaveWork=false: iOS 的 clearCacheExtra 是空实现
                             StartupMaintenanceShared.clearInvalidCacheIfDue(cacheExtraMayHaveWork = false)
-                            runCatching { StartupMaintenanceShared.syncBookProgressOnStartup() }
-                                .onFailure {
-                                    currentCoroutineContext().ensureActive()
-                                    AppLog.put("Startup WebDAV progress sync failed", it)
-                                }
+                            StartupMaintenanceShared.syncBookProgressOnStartup()
                             // 云端有新备份时弹本端确认框 (对照 app 端 MainActivity.backupSync):
                             // 标题 restore / 正文 webdav_after_local_restore_confirm, 用户确认后走共享恢复
                             // 入口 AppWebDavShared.restoreWebDav; 判定函数在"判定成立"时已回写"已提示过的

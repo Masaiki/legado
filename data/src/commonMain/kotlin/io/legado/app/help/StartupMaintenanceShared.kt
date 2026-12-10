@@ -16,6 +16,8 @@ import io.legado.app.help.config.ThemeConfigProviders
 import io.legado.app.help.storage.BackupRestoreHooks
 import io.legado.app.help.storage.BackupShared
 import io.legado.app.utils.systemCurrentTimeMillis
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * 启动期维护编排 (commonMain 下沉版)。
@@ -337,6 +339,11 @@ object StartupMaintenanceShared {
         runCatching { ensureAuthorization() }
             .onFailure { AppLog.put("启动期 WebDav 认证失败\n${it.message}", it) }
         if (AppWebDavShared.authorization == null) return
-        AppWebDavShared.downloadAllBookProgress()
+        // 拉取失败 (断网 / VPN 下 URL 异常等) 只记日志: 启动期调用方不一定有异常兜底, 不能因此崩溃
+        runCatching { AppWebDavShared.downloadAllBookProgress() }
+            .onFailure {
+                currentCoroutineContext().ensureActive()
+                AppLog.put("Startup WebDAV progress sync failed\n${it.message}", it)
+            }
     }
 }
